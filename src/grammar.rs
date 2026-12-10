@@ -17,6 +17,17 @@ pub fn pascal_case(kebab: &str) -> String {
         .collect()
 }
 
+/// Reads a `file://` path; standard input is read from the inherited descriptor, because
+/// reopening `/dev/stdin` fails with `Permission denied` when stdin is a pipe owned by sshd.
+fn read_paramfile(path: &str) -> std::io::Result<String> {
+    if matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut content)?;
+        return Ok(content);
+    }
+    fs::read_to_string(path)
+}
+
 fn expand_file_value(token: &str) -> Result<String> {
     let (prefix, value) = match token.split_once('=') {
         Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
@@ -24,7 +35,7 @@ fn expand_file_value(token: &str) -> Result<String> {
     };
     match value.strip_prefix("file://") {
         Some(path) => {
-            let content = fs::read_to_string(path).map_err(|error| {
+            let content = read_paramfile(path).map_err(|error| {
                 parameter(format!(
                     "Error parsing parameter: Unable to load paramfile {value}: {error}"
                 ))
