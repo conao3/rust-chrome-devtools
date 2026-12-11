@@ -151,6 +151,13 @@ pub(crate) fn session_reaper_interval() -> Duration {
         .unwrap_or(SESSION_REAPER_INTERVAL)
 }
 
+pub(crate) fn upload_file_cdp_fallback_enabled() -> bool {
+    env::var("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PageCleanup {
     pub(crate) page_id: u64,
@@ -910,6 +917,7 @@ impl RouterHandle {
         let queued_for_router = Arc::clone(&queued);
         let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
         let diagnostics_for_router = Arc::clone(&diagnostics);
+        let upload_file_cdp_fallback = upload_file_cdp_fallback_enabled();
         thread::spawn(move || {
             let mut next_id: u64 = 10_000;
             let mut abandoned_ids = HashMap::new();
@@ -942,6 +950,7 @@ impl RouterHandle {
                             &line,
                             &mut next_id,
                             &mut abandoned_ids,
+                            upload_file_cdp_fallback,
                         );
                         match result {
                             Ok(lines) => {
@@ -2499,6 +2508,106 @@ fn error_response_for_line(line: &str, message: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+const UPLOAD_FILE_HINT: &str = "Hint: use set_file_input with a CSS selector.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadFileOutcome {
+    Ok,
+    Error,
+    FallbackOk,
+    FallbackFailed,
+}
+
+impl UploadFileOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::FallbackOk => "fallback_ok",
+            Self::FallbackFailed => "fallback_failed",
+        }
+    }
+}
+
+pub(crate) fn upload_file_request_id(value: &serde_json::Value) -> String {
+    match value.get("id") {
+        Some(serde_json::Value::Number(number)) => number.to_string(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => "none".to_string(),
+    }
+}
+
+pub(crate) fn upload_file_start_log(
+    request_id: &str,
+    session_id: &str,
+    page_id: u64,
+    target_id: Option<&str>,
+) -> String {
+    format!(
+        "upload_file_start request={request_id} session={session_id} page={page_id} target={}",
+        target_id.unwrap_or("none")
+    )
+}
+
+pub(crate) fn upload_file_end_log(
+    request_id: &str,
+    session_id: &str,
+    outcome: UploadFileOutcome,
+) -> String {
+    format!(
+        "upload_file_end request={request_id} session={session_id} outcome={}",
+        outcome.as_str()
+    )
+}
+
+pub(crate) fn upload_file_fallback_log(request_id: &str, session_id: &str, page_id: u64) -> String {
+    format!("upload_file_fallback request={request_id} session={session_id} page={page_id}")
+}
+
+pub(crate) fn upload_file_fallback_failed_log(
+    request_id: &str,
+    session_id: &str,
+    page_id: u64,
+    error: &str,
+) -> String {
+    format!(
+        "warning: upload_file_fallback_failed request={request_id} session={session_id} page={page_id} error={error}"
+    )
+}
+
+pub(crate) fn upload_file_error_with_hint(line: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    if let Some(text) = value
+        .get_mut("result")
+        .and_then(|result| result.get_mut("content"))
+        .and_then(|content| content.as_array_mut())
+        .and_then(|content| content.first_mut())
+        .and_then(|item| item.get_mut("text"))
+    {
+        if let Some(existing) = text.as_str() {
+            *text = serde_json::Value::String(format!("{existing}\n{UPLOAD_FILE_HINT}"));
+        }
+    }
+    value.to_string()
+}
+
+fn response_is_error(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .map(|response| {
+            response.get("error").is_some()
+                || response
+                    .get("result")
+                    .and_then(|result| result.get("isError"))
+                    .and_then(|is_error| is_error.as_bool())
+                    == Some(true)
+        })
+        .unwrap_or(false)
+}
+
 fn upload_file_needs_fallback(line: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return false;
@@ -2573,6 +2682,7 @@ fn route_request(
     line: &str,
     next_id: &mut u64,
     abandoned_ids: &mut HashMap<u64, Instant>,
+    upload_file_cdp_fallback: bool,
 ) -> Result<Vec<String>, String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids);
@@ -2679,6 +2789,17 @@ fn route_request(
                 abandoned_ids,
             )?;
             let mut forwarded = value;
+            let upload_request_id = if other == "upload_file" {
+                let request_id = upload_file_request_id(&forwarded);
+                let target_id = session_target_id(sessions, session_id);
+                eprintln!(
+                    "{}",
+                    upload_file_start_log(&request_id, session_id, page_id, target_id.as_deref())
+                );
+                Some(request_id)
+            } else {
+                None
+            };
             let upload_paths = if other == "upload_file" {
                 forwarded
                     .get("params")
@@ -2695,6 +2816,12 @@ fn route_request(
             {
                 if let Err(message) = translate_uid_fields(arguments, sessions, session_id, page_id)
                 {
+                    if let Some(request_id) = upload_request_id.as_deref() {
+                        eprintln!(
+                            "{}",
+                            upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
+                        );
+                    }
                     return Ok(request_error_line(&forwarded, &message));
                 }
             }
@@ -2708,39 +2835,92 @@ fn route_request(
             } else {
                 None
             };
-            let lines = forward_line(
+            let lines = match forward_line(
                 mcp_stdin,
                 mcp_reader,
                 &forwarded.to_string(),
                 next_id,
                 abandoned_ids,
-            )?;
-            let lines = if other == "upload_file"
-                && lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true)
-            {
-                match current_port(profile)
-                    .ok_or_else(|| "missing DevTools port".to_string())
-                    .and_then(|port| {
-                        // Pin the fallback to the session's tab as well. When the target id is
-                        // unavailable, fail rather than hand off to another tab (the
-                        // session-boundary requirement from the project notes).
-                        let target_id = session_target_id(sessions, session_id)
-                            .ok_or_else(|| "session page target is not resolved".to_string())?;
-                        cdp::set_file_input_files(port, &target_id, &upload_paths)
-                    }) {
-                    Ok(()) => {
-                        eprintln!("upload_file_fallback session={session_id} page={page_id}");
-                        lines
-                            .last()
-                            .map(|line| upload_file_fallback_response(line))
-                            .unwrap_or_default()
-                    }
-                    Err(error) => {
+            ) {
+                Ok(lines) => lines,
+                Err(error) => {
+                    if let Some(request_id) = upload_request_id.as_deref() {
                         eprintln!(
-                            "warning: upload_file_fallback_failed session={session_id} page={page_id} error={error}"
+                            "{}",
+                            upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
                         );
-                        lines
                     }
+                    return Err(error);
+                }
+            };
+            let lines = if let Some(request_id) = upload_request_id.as_deref() {
+                let needs_fallback =
+                    lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true);
+                if needs_fallback && upload_file_cdp_fallback {
+                    match current_port(profile)
+                        .ok_or_else(|| "missing DevTools port".to_string())
+                        .and_then(|port| {
+                            // Pin the fallback to the session's tab as well. When the target id is
+                            // unavailable, fail rather than hand off to another tab (the
+                            // session-boundary requirement from the project notes).
+                            let target_id = session_target_id(sessions, session_id)
+                                .ok_or_else(|| "session page target is not resolved".to_string())?;
+                            cdp::set_file_input_files(port, &target_id, &upload_paths)
+                        }) {
+                        Ok(()) => {
+                            eprintln!(
+                                "{}",
+                                upload_file_fallback_log(request_id, session_id, page_id)
+                            );
+                            eprintln!(
+                                "{}",
+                                upload_file_end_log(
+                                    request_id,
+                                    session_id,
+                                    UploadFileOutcome::FallbackOk,
+                                )
+                            );
+                            lines
+                                .last()
+                                .map(|line| upload_file_fallback_response(line))
+                                .unwrap_or_default()
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "{}",
+                                upload_file_fallback_failed_log(
+                                    request_id, session_id, page_id, &error
+                                )
+                            );
+                            eprintln!(
+                                "{}",
+                                upload_file_end_log(
+                                    request_id,
+                                    session_id,
+                                    UploadFileOutcome::FallbackFailed,
+                                )
+                            );
+                            lines
+                        }
+                    }
+                } else if needs_fallback {
+                    let mut hinted = lines;
+                    if let Some(last) = hinted.last_mut() {
+                        *last = upload_file_error_with_hint(last);
+                    }
+                    eprintln!(
+                        "{}",
+                        upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
+                    );
+                    hinted
+                } else {
+                    let outcome = if lines.last().is_some_and(|line| response_is_error(line)) {
+                        UploadFileOutcome::Error
+                    } else {
+                        UploadFileOutcome::Ok
+                    };
+                    eprintln!("{}", upload_file_end_log(request_id, session_id, outcome));
+                    lines
                 }
             } else {
                 lines

@@ -1157,3 +1157,53 @@ fn parse_new_target_reads_id_url_and_title() {
     );
     assert!(parse_new_target("{}").is_err());
 }
+
+#[test]
+fn upload_file_log_line_formats() {
+    assert_eq!(upload_file_request_id(&serde_json::json!({"id": 42})), "42");
+    assert_eq!(
+        upload_file_request_id(&serde_json::json!({"id": "req-7"})),
+        "req-7"
+    );
+    assert_eq!(upload_file_request_id(&serde_json::json!({})), "none");
+    assert_eq!(
+        upload_file_start_log("42", "sess-abc", 2, Some("TARGET2")),
+        "upload_file_start request=42 session=sess-abc page=2 target=TARGET2"
+    );
+    assert_eq!(
+        upload_file_start_log("42", "sess-abc", 2, None),
+        "upload_file_start request=42 session=sess-abc page=2 target=none"
+    );
+    assert_eq!(
+        upload_file_end_log("42", "sess-abc", UploadFileOutcome::Ok),
+        "upload_file_end request=42 session=sess-abc outcome=ok"
+    );
+    assert_eq!(
+        upload_file_end_log("42", "sess-abc", UploadFileOutcome::Error),
+        "upload_file_end request=42 session=sess-abc outcome=error"
+    );
+    assert_eq!(
+        upload_file_end_log("42", "sess-abc", UploadFileOutcome::FallbackOk),
+        "upload_file_end request=42 session=sess-abc outcome=fallback_ok"
+    );
+    assert_eq!(
+        upload_file_end_log("42", "sess-abc", UploadFileOutcome::FallbackFailed),
+        "upload_file_end request=42 session=sess-abc outcome=fallback_failed"
+    );
+    assert_eq!(
+        upload_file_fallback_log("42", "sess-abc", 2),
+        "upload_file_fallback request=42 session=sess-abc page=2"
+    );
+    assert_eq!(
+        upload_file_fallback_failed_log("42", "sess-abc", 2, "session page target is not resolved"),
+        "warning: upload_file_fallback_failed request=42 session=sess-abc page=2 error=session page target is not resolved"
+    );
+    let mcp_error = r#"{"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"could not accept the file directly, and clicking it did not trigger a file chooser"}],"isError":true}}"#;
+    let hinted = upload_file_error_with_hint(mcp_error);
+    let parsed: serde_json::Value = serde_json::from_str(&hinted).unwrap();
+    assert_eq!(parsed["result"]["isError"], serde_json::json!(true));
+    assert_eq!(
+        parsed["result"]["content"][0]["text"],
+        "could not accept the file directly, and clicking it did not trigger a file chooser\nHint: use set_file_input with a CSS selector."
+    );
+}

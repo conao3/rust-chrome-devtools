@@ -163,7 +163,7 @@ Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax or 
 
 `daemon get-daemon-status` without `--profile` prints `{"Daemons": [...]}` with the status of every profile in the config file. The status includes `QueuedMcpRequests`, `MaxControlLatencyMs`, and `MaxForwardLatencyMs` for the recent diagnostic window, `Chrome` (`ready`, `unreachable` or `unknown`) with `ChromePort`, and `Respawns`, `AbnormalExits` and `LastEvent` from the health file. The default window is 600 seconds and can be changed with `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`. When Chrome is `unreachable`, restart the daemon to reattach it.
 
-`upload_file` first uses `chrome-devtools-mcp`. When MCP reports that direct upload and file chooser triggering both failed, the daemon sets the page's `input[type=file]` through Chrome DevTools Protocol as a fallback and logs `upload_file_fallback`.
+`upload_file` uses `chrome-devtools-mcp`. When MCP reports that direct upload and file chooser triggering both failed, the daemon returns that error with a hint to use `set_file_input` with a CSS selector; the Chrome DevTools Protocol fallback is off by default and runs only when `CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK=1` is set in the daemon environment (logging `upload_file_fallback`).
 
 `mcp run-batch` binds the given session and runs the `--steps` in order through the profile daemon. One `initialize` handshake is performed; then each `tool` step is issued as a `tools/call` and each `sleep_ms` step pauses the runner. Each `--steps` value is a JSON array of steps, one JSON step object, or one step in shorthand syntax, and several values are run in the order given:
 
