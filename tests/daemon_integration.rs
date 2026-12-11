@@ -1554,6 +1554,8 @@ fn upload_file_error_returns_hint_by_default() {
         env.devtools[0].file_input_calls()
     );
     let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert_one_line(&stderr, "upload_file_start request=86 ");
+    assert_one_line(&stderr, "upload_file_end request=86 ");
     assert!(
         stderr.contains(&format!(
             "upload_file_start request=86 session={session} page=2 target=FAKETARGET2"
@@ -1598,6 +1600,8 @@ fn upload_file_error_falls_back_to_cdp() {
         )]
     );
     let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert_one_line(&stderr, "upload_file_start request=86 ");
+    assert_one_line(&stderr, "upload_file_end request=86 ");
     assert!(
         stderr.contains(&format!(
             "upload_file_start request=86 session={session} page=2 target=FAKETARGET2"
@@ -1829,7 +1833,6 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
         "upload_file",
         serde_json::json!({"uid": token, "filePath": file.to_str().unwrap()}),
     );
-    assert_eq!(upload["result"]["isError"], serde_json::json!(true));
     let calls = env.devtools[0].file_input_calls();
     assert!(
         !calls.iter().any(|(target, _)| target == &other_target),
@@ -1839,7 +1842,10 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
         calls.is_empty(),
         "expected no DOM.setFileInputFiles calls when target is unknown: {calls:?}"
     );
+    assert_eq!(upload["result"]["isError"], serde_json::json!(true));
     let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert_one_line(&stderr, "upload_file_start request=422 ");
+    assert_one_line(&stderr, "upload_file_end request=422 ");
     assert!(
         stderr.contains(&format!(
             "upload_file_start request=422 session={session} page=1 target=none"
@@ -1862,6 +1868,17 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
 
 fn daemon_stderr(env: &TestEnv) -> String {
     fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default()
+}
+
+fn assert_one_line(stderr: &str, prefix: &str) {
+    let count = stderr
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .count();
+    assert_eq!(
+        count, 1,
+        "expected one line starting with {prefix:?}: {stderr}"
+    );
 }
 
 fn raw_tool_call(
@@ -1932,6 +1949,8 @@ fn page_scoped_call_with_non_object_arguments_is_refused() {
     );
     assert!(upload["error"]["message"].is_string(), "response: {upload}");
     let stderr = daemon_stderr(&env);
+    assert_one_line(&stderr, "upload_file_start request=450 ");
+    assert_one_line(&stderr, "upload_file_end request=450 ");
     assert!(
         stderr.contains(&format!(
             "upload_file_start request=450 session={session} page=none target=none"
@@ -1959,6 +1978,8 @@ fn upload_file_without_bound_session_logs_start_and_end() {
     );
     assert!(upload["error"]["message"].is_string(), "response: {upload}");
     let stderr = daemon_stderr(&env);
+    assert_one_line(&stderr, "upload_file_start request=460 ");
+    assert_one_line(&stderr, "upload_file_end request=460 ");
     assert!(
         stderr.contains("upload_file_start request=460 session=none page=none target=none"),
         "stderr: {stderr}"
@@ -1984,6 +2005,8 @@ fn upload_file_logs_start_and_end_when_session_page_fails() {
     );
     assert!(upload["error"]["message"].is_string(), "response: {upload}");
     let stderr = daemon_stderr(&env);
+    assert_one_line(&stderr, "upload_file_start request=470 ");
+    assert_one_line(&stderr, "upload_file_end request=470 ");
     assert!(
         stderr.contains(&format!(
             "upload_file_start request=470 session={session} page=none target=none"
@@ -2027,6 +2050,8 @@ fn upload_file_request_id_stays_on_one_log_line() {
     assert_eq!(upload["id"], serde_json::json!(id), "response: {upload}");
     let stderr = daemon_stderr(&env);
     let escaped_id = format!("\"r1\\n{forged}\\r\\u{{2028}}{forged}\"");
+    assert_one_line(&stderr, &format!("upload_file_start request={escaped_id} "));
+    assert_one_line(&stderr, &format!("upload_file_end request={escaped_id} "));
     assert!(
         stderr.contains(&format!(
             "upload_file_start request={escaped_id} session={session} page=2 target=FAKETARGET2"

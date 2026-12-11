@@ -1089,7 +1089,7 @@ impl RouterHandle {
         if elapsed >= control_warn_latency() {
             eprintln!(
                 "warning: slow control command={} elapsed_ms={} max_control_latency_ms={max_ms}",
-                name,
+                log_escape(name),
                 elapsed.as_millis()
             );
         }
@@ -3389,7 +3389,14 @@ pub(crate) fn handle_daemon_client(
             continue;
         }
 
-        let response = router.enqueue_forward(bound.id.as_deref(), &forwarded)?;
+        let response = match router.enqueue_forward(bound.id.as_deref(), &forwarded) {
+            Ok(response) => response,
+            Err(error) => {
+                // The router is gone; an upload_file that never reaches it still gets its lines.
+                drop(upload_file_log_for_line(&forwarded, bound.id.as_deref()));
+                return Err(error);
+            }
+        };
         for response_line in wait_forward_response(&stream, response)? {
             stream
                 .write_all(response_line.as_bytes())
