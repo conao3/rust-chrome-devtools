@@ -60,6 +60,16 @@ impl FakeDevTools {
         state.targets.retain(|target| target.id != id);
     }
 
+    fn target_ids(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .targets
+            .iter()
+            .map(|target| target.id.clone())
+            .collect()
+    }
+
     fn file_input_calls(&self) -> Vec<(String, Vec<String>)> {
         self.state.lock().unwrap().file_input_calls.clone()
     }
@@ -216,6 +226,8 @@ impl TestEnv {
         }
         if self.upload_file_cdp_fallback {
             command.env("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK", "1");
+        } else {
+            command.env_remove("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK");
         }
         command
     }
@@ -1784,6 +1796,27 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
         "expected unresolved target for session: {session_state}"
     );
 
+    // A second session keeps its own page open, so a live target the fallback could wrongly use
+    // exists while the first session's target is unknown.
+    let other = env.create_session();
+    let mut other_stream = env.connect();
+    bind_stream(&mut other_stream, &other);
+    tool_call(
+        &mut other_stream,
+        430,
+        "take_snapshot",
+        serde_json::json!({}),
+    );
+    let other_target = env.wait_session(&other, |state| state["TargetId"].is_string())["TargetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        env.devtools[0].target_ids().contains(&other_target),
+        "expected the other session's target to stay live: {:?}",
+        env.devtools[0].target_ids()
+    );
+
     let token = uid_token(&tool_call(
         &mut stream,
         421,
@@ -1797,10 +1830,14 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
         serde_json::json!({"uid": token, "filePath": file.to_str().unwrap()}),
     );
     assert_eq!(upload["result"]["isError"], serde_json::json!(true));
+    let calls = env.devtools[0].file_input_calls();
     assert!(
-        env.devtools[0].file_input_calls().is_empty(),
-        "expected no DOM.setFileInputFiles calls when target is unknown: {:?}",
-        env.devtools[0].file_input_calls()
+        !calls.iter().any(|(target, _)| target == &other_target),
+        "expected no DOM.setFileInputFiles call on the other session's target {other_target}: {calls:?}"
+    );
+    assert!(
+        calls.is_empty(),
+        "expected no DOM.setFileInputFiles calls when target is unknown: {calls:?}"
     );
     let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
     assert!(
