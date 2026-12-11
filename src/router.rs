@@ -880,7 +880,9 @@ fn record_forward_diagnostic(
     if total >= forward_warn_latency() {
         let (method, tool) = request_label(line);
         eprintln!(
-            "warning: slow forward method={method} tool={tool} session={} queue_wait_ms={} total_ms={} queued_at_enqueue={queued_at_enqueue} queued_after_done={queued_after_done} max_forward_latency_ms={max_ms}",
+            "warning: slow forward method={} tool={} session={} queue_wait_ms={} total_ms={} queued_at_enqueue={queued_at_enqueue} queued_after_done={queued_after_done} max_forward_latency_ms={max_ms}",
+            log_escape(&method),
+            log_escape(&tool),
             session_id.unwrap_or(""),
             queue_wait.as_millis(),
             total.as_millis()
@@ -2529,11 +2531,25 @@ impl UploadFileOutcome {
     }
 }
 
+/// Escapes control characters and Unicode line separators, so a value taken from a request can
+/// never start a new line in the daemon log.
+pub(crate) fn log_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+/// The JSON-RPC id as it appears in the log: JSON-encoded (a string id keeps its quotes), with
+/// control characters escaped.
 pub(crate) fn upload_file_request_id(value: &serde_json::Value) -> String {
     match value.get("id") {
-        Some(serde_json::Value::Number(number)) => number.to_string(),
-        Some(serde_json::Value::String(text)) => text.clone(),
-        Some(other) => other.to_string(),
+        Some(id) => log_escape(&id.to_string()),
         None => "none".to_string(),
     }
 }
@@ -2541,13 +2557,89 @@ pub(crate) fn upload_file_request_id(value: &serde_json::Value) -> String {
 pub(crate) fn upload_file_start_log(
     request_id: &str,
     session_id: &str,
-    page_id: u64,
+    page_id: Option<u64>,
     target_id: Option<&str>,
 ) -> String {
+    let page = page_id.map_or_else(|| "none".to_string(), |page_id| page_id.to_string());
     format!(
-        "upload_file_start request={request_id} session={session_id} page={page_id} target={}",
+        "upload_file_start request={request_id} session={session_id} page={page} target={}",
         target_id.unwrap_or("none")
     )
+}
+
+/// Start and end lines of one `upload_file` request. A line not written by the time the value is
+/// dropped is written then: the start line with `page=none`, the end line with `outcome=error`.
+pub(crate) struct UploadFileLog {
+    request_id: String,
+    session_id: String,
+    started: bool,
+    ended: bool,
+}
+
+impl UploadFileLog {
+    pub(crate) fn new(value: &serde_json::Value, session_id: Option<&str>) -> Self {
+        Self {
+            request_id: upload_file_request_id(value),
+            session_id: session_id.unwrap_or("none").to_string(),
+            started: false,
+            ended: false,
+        }
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub(crate) fn start(&mut self, page_id: Option<u64>, target_id: Option<&str>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        eprintln!(
+            "{}",
+            upload_file_start_log(&self.request_id, &self.session_id, page_id, target_id)
+        );
+    }
+
+    pub(crate) fn end(&mut self, outcome: UploadFileOutcome) {
+        self.start(None, None);
+        if self.ended {
+            return;
+        }
+        self.ended = true;
+        eprintln!(
+            "{}",
+            upload_file_end_log(&self.request_id, &self.session_id, outcome)
+        );
+    }
+}
+
+impl Drop for UploadFileLog {
+    fn drop(&mut self) {
+        self.end(UploadFileOutcome::Error);
+    }
+}
+
+/// The log of an `upload_file` call, or `None` when the line is not one.
+pub(crate) fn upload_file_log_for_line(
+    line: &str,
+    session_id: Option<&str>,
+) -> Option<UploadFileLog> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let is_upload_file = value.get("method").and_then(|method| method.as_str())
+        == Some("tools/call")
+        && value
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(|name| name.as_str())
+            == Some("upload_file");
+    is_upload_file.then(|| UploadFileLog::new(&value, session_id))
+}
+
+fn end_upload_file_log(log: &mut Option<UploadFileLog>, outcome: UploadFileOutcome) {
+    if let Some(log) = log.as_mut() {
+        log.end(outcome);
+    }
 }
 
 pub(crate) fn upload_file_end_log(
@@ -2572,7 +2664,8 @@ pub(crate) fn upload_file_fallback_failed_log(
     error: &str,
 ) -> String {
     format!(
-        "warning: upload_file_fallback_failed request={request_id} session={session_id} page={page_id} error={error}"
+        "warning: upload_file_fallback_failed request={request_id} session={session_id} page={page_id} error={}",
+        log_escape(error)
     )
 }
 
@@ -2776,6 +2869,10 @@ fn route_request(
                 .ok_or_else(|| format!("failed to route native tool: {other}"))
         }
         other if is_page_scoped_tool(other) => {
+            // Dropping the log writes the start and end lines that are still missing, so every
+            // upload_file request gets both, whichever path returns.
+            let mut upload_log =
+                (other == "upload_file").then(|| UploadFileLog::new(&value, session_id));
             let Some(session_id) = session_id else {
                 return Err("page-scoped tool requires a bound session".to_string());
             };
@@ -2789,17 +2886,11 @@ fn route_request(
                 abandoned_ids,
             )?;
             let mut forwarded = value;
-            let upload_request_id = if other == "upload_file" {
-                let request_id = upload_file_request_id(&forwarded);
+            if let Some(log) = upload_log.as_mut() {
                 let target_id = session_target_id(sessions, session_id);
-                eprintln!(
-                    "{}",
-                    upload_file_start_log(&request_id, session_id, page_id, target_id.as_deref())
-                );
-                Some(request_id)
-            } else {
-                None
-            };
+                log.start(Some(page_id), target_id.as_deref());
+            }
+            let upload_request_id = upload_log.as_ref().map(|log| log.request_id().to_string());
             let upload_paths = if other == "upload_file" {
                 forwarded
                     .get("params")
@@ -2816,12 +2907,6 @@ fn route_request(
             {
                 if let Err(message) = translate_uid_fields(arguments, sessions, session_id, page_id)
                 {
-                    if let Some(request_id) = upload_request_id.as_deref() {
-                        eprintln!(
-                            "{}",
-                            upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
-                        );
-                    }
                     return Ok(request_error_line(&forwarded, &message));
                 }
             }
@@ -2835,24 +2920,13 @@ fn route_request(
             } else {
                 None
             };
-            let lines = match forward_line(
+            let lines = forward_line(
                 mcp_stdin,
                 mcp_reader,
                 &forwarded.to_string(),
                 next_id,
                 abandoned_ids,
-            ) {
-                Ok(lines) => lines,
-                Err(error) => {
-                    if let Some(request_id) = upload_request_id.as_deref() {
-                        eprintln!(
-                            "{}",
-                            upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
-                        );
-                    }
-                    return Err(error);
-                }
-            };
+            )?;
             let lines = if let Some(request_id) = upload_request_id.as_deref() {
                 let needs_fallback =
                     lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true);
@@ -2872,14 +2946,7 @@ fn route_request(
                                 "{}",
                                 upload_file_fallback_log(request_id, session_id, page_id)
                             );
-                            eprintln!(
-                                "{}",
-                                upload_file_end_log(
-                                    request_id,
-                                    session_id,
-                                    UploadFileOutcome::FallbackOk,
-                                )
-                            );
+                            end_upload_file_log(&mut upload_log, UploadFileOutcome::FallbackOk);
                             lines
                                 .last()
                                 .map(|line| upload_file_fallback_response(line))
@@ -2892,14 +2959,7 @@ fn route_request(
                                     request_id, session_id, page_id, &error
                                 )
                             );
-                            eprintln!(
-                                "{}",
-                                upload_file_end_log(
-                                    request_id,
-                                    session_id,
-                                    UploadFileOutcome::FallbackFailed,
-                                )
-                            );
+                            end_upload_file_log(&mut upload_log, UploadFileOutcome::FallbackFailed);
                             lines
                         }
                     }
@@ -2908,10 +2968,7 @@ fn route_request(
                     if let Some(last) = hinted.last_mut() {
                         *last = upload_file_error_with_hint(last);
                     }
-                    eprintln!(
-                        "{}",
-                        upload_file_end_log(request_id, session_id, UploadFileOutcome::Error)
-                    );
+                    end_upload_file_log(&mut upload_log, UploadFileOutcome::Error);
                     hinted
                 } else {
                     let outcome = if lines.last().is_some_and(|line| response_is_error(line)) {
@@ -2919,7 +2976,7 @@ fn route_request(
                     } else {
                         UploadFileOutcome::Ok
                     };
-                    eprintln!("{}", upload_file_end_log(request_id, session_id, outcome));
+                    end_upload_file_log(&mut upload_log, outcome);
                     lines
                 }
             } else {
@@ -3277,6 +3334,8 @@ pub(crate) fn handle_daemon_client(
 
         let forwarded = sanitize_outgoing_request(line);
         if bound.id.is_none() && !json_has_method(&forwarded, "tools/list") {
+            // An upload_file refused here still gets its start and end lines.
+            drop(upload_file_log_for_line(&forwarded, None));
             if let Some(id) = extract_jsonrpc_id_value(&forwarded) {
                 let response =
                     jsonrpc_error_response(id, -32000, "session bind required for MCP forwarding");

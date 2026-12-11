@@ -262,7 +262,10 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
                     let _ = stop_tx.send(());
                 }
                 Err(DaemonError::Client(message)) => {
-                    eprintln!("warning: daemon client connection failed: {message}");
+                    eprintln!(
+                        "warning: daemon client connection failed: {}",
+                        crate::router::log_escape(&message)
+                    );
                 }
                 Err(DaemonError::Fatal(message)) => {
                     eprintln!("error: daemon client fatal error: {message}");

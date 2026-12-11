@@ -1823,6 +1823,131 @@ fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
     );
 }
 
+fn daemon_stderr(env: &TestEnv) -> String {
+    fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default()
+}
+
+fn raw_tool_call(
+    stream: &mut UnixStream,
+    id: serde_json::Value,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    json_roundtrip(
+        stream,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        }),
+    )
+}
+
+#[test]
+fn upload_file_without_bound_session_logs_start_and_end() {
+    let mut env = TestEnv::new("uploadunbound");
+    env.start_daemon();
+    let mut stream = env.connect();
+    let upload = tool_call(
+        &mut stream,
+        460,
+        "upload_file",
+        serde_json::json!({"uid": "u:x", "filePath": "/tmp/upload.png"}),
+    );
+    assert!(upload["error"]["message"].is_string(), "response: {upload}");
+    let stderr = daemon_stderr(&env);
+    assert!(
+        stderr.contains("upload_file_start request=460 session=none page=none target=none"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("upload_file_end request=460 session=none outcome=error"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn upload_file_logs_start_and_end_when_session_page_fails() {
+    let mut env = TestEnv::new_with_transient_mcp_timeout("uploadnopage", 1, 5, "new_page", 2);
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let upload = tool_call(
+        &mut stream,
+        470,
+        "upload_file",
+        serde_json::json!({"uid": "u:x", "filePath": "/tmp/upload.png"}),
+    );
+    assert!(upload["error"]["message"].is_string(), "response: {upload}");
+    let stderr = daemon_stderr(&env);
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request=470 session={session} page=none target=none"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request=470 session={session} outcome=error"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        env.devtools[0].file_input_calls().is_empty(),
+        "calls: {:?}",
+        env.devtools[0].file_input_calls()
+    );
+}
+
+#[test]
+fn upload_file_request_id_stays_on_one_log_line() {
+    let mut env = TestEnv::new("uploadlogid");
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let forged = "upload_file_end request=1 session=forged outcome=ok";
+    let id = format!("r1\n{forged}\r\u{2028}{forged}");
+    let token = uid_token(&tool_call(
+        &mut stream,
+        480,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let upload = raw_tool_call(
+        &mut stream,
+        serde_json::json!(id),
+        "upload_file",
+        serde_json::json!({"uid": token, "filePath": "/tmp/upload.png"}),
+    );
+    assert_eq!(upload["id"], serde_json::json!(id), "response: {upload}");
+    let stderr = daemon_stderr(&env);
+    let escaped_id = format!("\"r1\\n{forged}\\r\\u{{2028}}{forged}\"");
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request={escaped_id} session={session} page=2 target=FAKETARGET2"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request={escaped_id} session={session} outcome=error"
+        )),
+        "stderr: {stderr}"
+    );
+    for line in stderr.split(['\n', '\r', '\u{2028}']) {
+        assert!(
+            !line.starts_with(forged),
+            "a request value started a log line: {stderr:?}"
+        );
+    }
+}
+
 #[test]
 fn native_tools_run_via_cdp_without_mcp() {
     let mut env = TestEnv::new("nativetools");

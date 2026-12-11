@@ -1163,16 +1163,30 @@ fn upload_file_log_line_formats() {
     assert_eq!(upload_file_request_id(&serde_json::json!({"id": 42})), "42");
     assert_eq!(
         upload_file_request_id(&serde_json::json!({"id": "req-7"})),
-        "req-7"
+        "\"req-7\""
+    );
+    assert_eq!(
+        upload_file_request_id(&serde_json::json!({
+            "id": "x\nupload_file_end request=1 session=s outcome=ok"
+        })),
+        "\"x\\nupload_file_end request=1 session=s outcome=ok\""
+    );
+    assert_eq!(
+        upload_file_request_id(&serde_json::json!({"id": "a\u{2028}b"})),
+        "\"a\\u{2028}b\""
     );
     assert_eq!(upload_file_request_id(&serde_json::json!({})), "none");
     assert_eq!(
-        upload_file_start_log("42", "sess-abc", 2, Some("TARGET2")),
+        upload_file_start_log("42", "sess-abc", Some(2), Some("TARGET2")),
         "upload_file_start request=42 session=sess-abc page=2 target=TARGET2"
     );
     assert_eq!(
-        upload_file_start_log("42", "sess-abc", 2, None),
+        upload_file_start_log("42", "sess-abc", Some(2), None),
         "upload_file_start request=42 session=sess-abc page=2 target=none"
+    );
+    assert_eq!(
+        upload_file_start_log("42", "none", None, None),
+        "upload_file_start request=42 session=none page=none target=none"
     );
     assert_eq!(
         upload_file_end_log("42", "sess-abc", UploadFileOutcome::Ok),
@@ -1198,6 +1212,10 @@ fn upload_file_log_line_formats() {
         upload_file_fallback_failed_log("42", "sess-abc", 2, "session page target is not resolved"),
         "warning: upload_file_fallback_failed request=42 session=sess-abc page=2 error=session page target is not resolved"
     );
+    assert_eq!(
+        upload_file_fallback_failed_log("42", "sess-abc", 2, "no such file: /tmp/a\nb\rc"),
+        "warning: upload_file_fallback_failed request=42 session=sess-abc page=2 error=no such file: /tmp/a\\nb\\rc"
+    );
     let mcp_error = r#"{"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"could not accept the file directly, and clicking it did not trigger a file chooser"}],"isError":true}}"#;
     let hinted = upload_file_error_with_hint(mcp_error);
     let parsed: serde_json::Value = serde_json::from_str(&hinted).unwrap();
@@ -1206,4 +1224,15 @@ fn upload_file_log_line_formats() {
         parsed["result"]["content"][0]["text"],
         "could not accept the file directly, and clicking it did not trigger a file chooser\nHint: use set_file_input with a CSS selector."
     );
+}
+
+#[test]
+fn log_escape_keeps_values_on_one_line() {
+    assert_eq!(log_escape("plain value"), "plain value");
+    assert_eq!(log_escape("a\nb\r\tc\u{1b}d"), "a\\nb\\r\\tc\\u{1b}d");
+    assert_eq!(
+        log_escape("a\u{85}b\u{2028}c\u{2029}d"),
+        "a\\u{85}b\\u{2028}c\\u{2029}d"
+    );
+    assert!(!log_escape("x\ny").contains('\n'));
 }
