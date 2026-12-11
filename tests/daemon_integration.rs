@@ -22,6 +22,7 @@ struct TestEnv {
     fake_mcp_hang_tool: Option<String>,
     fake_mcp_hang_secs: Option<u64>,
     fake_mcp_persist_pages: bool,
+    upload_file_cdp_fallback: bool,
     devtools: Vec<FakeDevTools>,
 }
 
@@ -40,6 +41,7 @@ struct FakeTarget {
 struct FakeState {
     targets: Vec<FakeTarget>,
     markers: HashMap<String, String>,
+    file_input_calls: Vec<(String, Vec<String>)>,
 }
 
 impl FakeDevTools {
@@ -51,6 +53,15 @@ impl FakeDevTools {
             .find(|target| target.id == id)
             .unwrap();
         target.url = url.to_string();
+    }
+
+    fn remove_target(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.targets.retain(|target| target.id != id);
+    }
+
+    fn file_input_calls(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().unwrap().file_input_calls.clone()
     }
 }
 
@@ -113,6 +124,12 @@ impl TestEnv {
         env
     }
 
+    fn new_with_upload_file_fallback(tag: &str) -> Self {
+        let mut env = Self::new(tag);
+        env.upload_file_cdp_fallback = true;
+        env
+    }
+
     fn new_with_options(
         tag: &str,
         session_ttl_secs: Option<u64>,
@@ -153,6 +170,7 @@ impl TestEnv {
             fake_mcp_hang_tool,
             fake_mcp_hang_secs,
             fake_mcp_persist_pages: false,
+            upload_file_cdp_fallback: false,
             devtools: vec![devtools],
         }
     }
@@ -195,6 +213,9 @@ impl TestEnv {
         }
         if self.fake_mcp_persist_pages {
             command.env("FAKE_MCP_PERSIST_PAGES", "1");
+        }
+        if self.upload_file_cdp_fallback {
+            command.env("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK", "1");
         }
         command
     }
@@ -398,6 +419,7 @@ fn spawn_fake_devtools() -> FakeDevTools {
             url: "about:blank".to_string(),
         }],
         markers: HashMap::new(),
+        file_input_calls: Vec::new(),
     }));
     let state_for_thread = Arc::clone(&state);
     let handle = thread::spawn(move || {
@@ -505,10 +527,26 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
                     "nodeId": 7
                 }
             }),
-            "DOM.setFileInputFiles" => serde_json::json!({
-                "id": id,
-                "result": {}
-            }),
+            "DOM.setFileInputFiles" => {
+                let files = value["params"]["files"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                state
+                    .lock()
+                    .unwrap()
+                    .file_input_calls
+                    .push((target_id.clone(), files));
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
             "Runtime.evaluate" if value["params"]["returnByValue"] == serde_json::json!(false) => {
                 // Evaluation that grabs an element. Real Chrome returns a remote object, and the
                 // caller passes its objectId to DOM.setFileInputFiles.
@@ -1467,8 +1505,60 @@ fn evaluate_script_and_nested_uid_fields_translate_tokens() {
 }
 
 #[test]
+fn upload_file_error_returns_hint_by_default() {
+    let mut env = TestEnv::new("uploaddefault");
+    env.start_daemon();
+    let session = env.create_session();
+    let file = env.home.join("upload.png");
+    fs::write(&file, b"png").unwrap();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let token = uid_token(&tool_call(
+        &mut stream,
+        85,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let upload = tool_call(
+        &mut stream,
+        86,
+        "upload_file",
+        serde_json::json!({"uid": token, "filePath": file.to_str().unwrap()}),
+    );
+    assert_eq!(upload["result"]["isError"], serde_json::json!(true));
+    let text = content_text(&upload);
+    assert!(
+        text.contains("could not accept the file directly")
+            && text.contains("clicking it did not trigger a file chooser"),
+        "expected original MCP error in response: {upload}"
+    );
+    assert!(
+        text.contains("set_file_input"),
+        "expected set_file_input hint in response: {upload}"
+    );
+    assert!(
+        env.devtools[0].file_input_calls().is_empty(),
+        "expected no DOM.setFileInputFiles calls by default: {:?}",
+        env.devtools[0].file_input_calls()
+    );
+    let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request=86 session={session} page=2 target=FAKETARGET2"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request=86 session={session} outcome=error"
+        )),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn upload_file_error_falls_back_to_cdp() {
-    let mut env = TestEnv::new("uploadfb");
+    let mut env = TestEnv::new_with_upload_file_fallback("uploadfb");
     env.start_daemon();
     let session = env.create_session();
     let file = env.home.join("upload.png");
@@ -1488,6 +1578,249 @@ fn upload_file_error_falls_back_to_cdp() {
         serde_json::json!({"uid": token, "filePath": file.to_str().unwrap()}),
     );
     assert_eq!(content_text(&upload), "uploaded file via CDP fallback");
+    assert_eq!(
+        env.devtools[0].file_input_calls(),
+        vec![(
+            "FAKETARGET2".to_string(),
+            vec![file.to_str().unwrap().to_string()]
+        )]
+    );
+    let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request=86 session={session} page=2 target=FAKETARGET2"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_fallback request=86 session={session} page=2"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request=86 session={session} outcome=fallback_ok"
+        )),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn two_sessions_upload_file_default_returns_error_with_hint() {
+    let mut env = TestEnv::new("upload2def");
+    env.start_daemon();
+    let first = env.create_session();
+    let second = env.create_session();
+    let file_a = env.home.join("first.png");
+    let file_b = env.home.join("second.png");
+    fs::write(&file_a, b"a").unwrap();
+    fs::write(&file_b, b"b").unwrap();
+
+    let mut first_stream = env.connect();
+    let mut second_stream = env.connect();
+    bind_stream(&mut first_stream, &first);
+    bind_stream(&mut second_stream, &second);
+
+    let first_token = uid_token(&tool_call(
+        &mut first_stream,
+        401,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let second_token = uid_token(&tool_call(
+        &mut second_stream,
+        402,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let path_a = file_a.to_str().unwrap().to_string();
+    let path_b = file_b.to_str().unwrap().to_string();
+
+    let h1 = thread::spawn(move || {
+        b1.wait();
+        tool_call(
+            &mut first_stream,
+            403,
+            "upload_file",
+            serde_json::json!({"uid": first_token, "filePath": path_a}),
+        )
+    });
+    let h2 = thread::spawn(move || {
+        b2.wait();
+        tool_call(
+            &mut second_stream,
+            404,
+            "upload_file",
+            serde_json::json!({"uid": second_token, "filePath": path_b}),
+        )
+    });
+
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    for response in [&r1, &r2] {
+        assert_eq!(response["result"]["isError"], serde_json::json!(true));
+        let text = content_text(response);
+        assert!(
+            text.contains("could not accept the file directly") && text.contains("set_file_input"),
+            "response: {response}"
+        );
+    }
+    assert!(
+        env.devtools[0].file_input_calls().is_empty(),
+        "expected no DOM.setFileInputFiles calls: {:?}",
+        env.devtools[0].file_input_calls()
+    );
+}
+
+#[test]
+fn two_sessions_upload_file_fallback_enabled_targets_own_page() {
+    let mut env = TestEnv::new_with_upload_file_fallback("upload2fb");
+    env.start_daemon();
+    let first = env.create_session();
+    let second = env.create_session();
+    let file_a = env.home.join("first.png");
+    let file_b = env.home.join("second.png");
+    fs::write(&file_a, b"a").unwrap();
+    fs::write(&file_b, b"b").unwrap();
+
+    let mut first_stream = env.connect();
+    let mut second_stream = env.connect();
+    bind_stream(&mut first_stream, &first);
+    bind_stream(&mut second_stream, &second);
+
+    let first_token = uid_token(&tool_call(
+        &mut first_stream,
+        411,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let second_token = uid_token(&tool_call(
+        &mut second_stream,
+        412,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+
+    let first_target = env.wait_session(&first, |state| state["TargetId"].is_string())["TargetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_target =
+        env.wait_session(&second, |state| state["TargetId"].is_string())["TargetId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_ne!(first_target, second_target);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let path_a = file_a.to_str().unwrap().to_string();
+    let path_b = file_b.to_str().unwrap().to_string();
+    let path_a_expected = path_a.clone();
+    let path_b_expected = path_b.clone();
+
+    let h1 = thread::spawn(move || {
+        b1.wait();
+        tool_call(
+            &mut first_stream,
+            413,
+            "upload_file",
+            serde_json::json!({"uid": first_token, "filePath": path_a}),
+        )
+    });
+    let h2 = thread::spawn(move || {
+        b2.wait();
+        tool_call(
+            &mut second_stream,
+            414,
+            "upload_file",
+            serde_json::json!({"uid": second_token, "filePath": path_b}),
+        )
+    });
+
+    let r1 = h1.join().unwrap();
+    let r2 = h2.join().unwrap();
+    assert_eq!(content_text(&r1), "uploaded file via CDP fallback");
+    assert_eq!(content_text(&r2), "uploaded file via CDP fallback");
+
+    let calls = env.devtools[0].file_input_calls();
+    assert_eq!(calls.len(), 2, "calls: {calls:?}");
+    assert!(
+        calls.contains(&(first_target.clone(), vec![path_a_expected])),
+        "missing first session call on {first_target}: {calls:?}"
+    );
+    assert!(
+        calls.contains(&(second_target.clone(), vec![path_b_expected])),
+        "missing second session call on {second_target}: {calls:?}"
+    );
+}
+
+#[test]
+fn upload_file_fallback_enabled_unknown_target_fails_without_cdp_call() {
+    let mut env = TestEnv::new_with_upload_file_fallback("uploadunk");
+    env.start_daemon();
+    let session = env.create_session();
+    let file = env.home.join("upload.png");
+    fs::write(&file, b"png").unwrap();
+
+    env.devtools[0].remove_target("FAKETARGET1");
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    tool_call(
+        &mut stream,
+        420,
+        "select_page",
+        serde_json::json!({"pageId": 1}),
+    );
+    let session_state = env.wait_session(&session, |state| state["Page"] == 1);
+    assert!(
+        session_state["TargetId"].is_null(),
+        "expected unresolved target for session: {session_state}"
+    );
+
+    let token = uid_token(&tool_call(
+        &mut stream,
+        421,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let upload = tool_call(
+        &mut stream,
+        422,
+        "upload_file",
+        serde_json::json!({"uid": token, "filePath": file.to_str().unwrap()}),
+    );
+    assert_eq!(upload["result"]["isError"], serde_json::json!(true));
+    assert!(
+        env.devtools[0].file_input_calls().is_empty(),
+        "expected no DOM.setFileInputFiles calls when target is unknown: {:?}",
+        env.devtools[0].file_input_calls()
+    );
+    let stderr = fs::read_to_string(env.home.join("daemon.stderr")).unwrap_or_default();
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request=422 session={session} page=1 target=none"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_fallback_failed request=422 session={session} page=1"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request=422 session={session} outcome=fallback_failed"
+        )),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
