@@ -2642,6 +2642,18 @@ fn end_upload_file_log(log: &mut Option<UploadFileLog>, outcome: UploadFileOutco
     }
 }
 
+/// Every page-scoped call forwarded to MCP carries the session's `pageId`, which is set inside
+/// `arguments`. A call whose `arguments` is present but not an object cannot carry it.
+pub(crate) fn page_scoped_arguments_error(value: &serde_json::Value) -> Option<String> {
+    match value
+        .get("params")
+        .and_then(|params| params.get("arguments"))
+    {
+        None | Some(serde_json::Value::Object(_)) => None,
+        Some(_) => Some("tool arguments must be a JSON object".to_string()),
+    }
+}
+
 pub(crate) fn upload_file_end_log(
     request_id: &str,
     session_id: &str,
@@ -2876,6 +2888,9 @@ fn route_request(
             let Some(session_id) = session_id else {
                 return Err("page-scoped tool requires a bound session".to_string());
             };
+            if let Some(message) = page_scoped_arguments_error(&value) {
+                return Ok(request_error_line(&value, &message));
+            }
             let page_id = ensure_session_page(
                 mcp_stdin,
                 mcp_reader,

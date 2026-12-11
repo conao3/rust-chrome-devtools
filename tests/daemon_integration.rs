@@ -1848,6 +1848,68 @@ fn raw_tool_call(
 }
 
 #[test]
+fn page_scoped_call_with_non_object_arguments_is_refused() {
+    let mut env = TestEnv::new("pageargs");
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    for (index, arguments) in [
+        serde_json::json!("not an object"),
+        serde_json::json!(["pageId", 1]),
+        serde_json::json!(null),
+        serde_json::json!(7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 440 + index as u64;
+        let response = raw_tool_call(
+            &mut stream,
+            serde_json::json!(id),
+            "take_screenshot",
+            arguments.clone(),
+        );
+        assert_eq!(
+            response["id"],
+            serde_json::json!(id),
+            "response: {response}"
+        );
+        assert!(
+            response["error"]["message"].is_string(),
+            "expected a JSON-RPC error for arguments {arguments}: {response}"
+        );
+        assert!(
+            response.get("result").is_none(),
+            "page-scoped call with arguments {arguments} reached MCP: {response}"
+        );
+    }
+    let fine = tool_call(&mut stream, 449, "take_screenshot", serde_json::json!({}));
+    assert_eq!(content_text(&fine), "ok page=2");
+
+    let upload = raw_tool_call(
+        &mut stream,
+        serde_json::json!(450),
+        "upload_file",
+        serde_json::json!("/tmp/upload.png"),
+    );
+    assert!(upload["error"]["message"].is_string(), "response: {upload}");
+    let stderr = daemon_stderr(&env);
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_start request=450 session={session} page=none target=none"
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "upload_file_end request=450 session={session} outcome=error"
+        )),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn upload_file_without_bound_session_logs_start_and_end() {
     let mut env = TestEnv::new("uploadunbound");
     env.start_daemon();

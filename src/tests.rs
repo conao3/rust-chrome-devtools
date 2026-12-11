@@ -1236,3 +1236,31 @@ fn log_escape_keeps_values_on_one_line() {
     );
     assert!(!log_escape("x\ny").contains('\n'));
 }
+
+#[test]
+fn page_scoped_arguments_must_be_an_object() {
+    let call = |arguments: Option<serde_json::Value>| {
+        let mut params = serde_json::json!({"name": "upload_file"});
+        if let Some(arguments) = arguments {
+            params["arguments"] = arguments;
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    };
+    assert_eq!(page_scoped_arguments_error(&call(None)), None);
+    assert_eq!(
+        page_scoped_arguments_error(&call(Some(serde_json::json!({"uid": "x"})))),
+        None
+    );
+    for arguments in [
+        serde_json::json!(null),
+        serde_json::json!("uid"),
+        serde_json::json!(["uid"]),
+        serde_json::json!(3),
+        serde_json::json!(true),
+    ] {
+        assert!(
+            page_scoped_arguments_error(&call(Some(arguments.clone()))).is_some(),
+            "arguments {arguments} must be refused"
+        );
+    }
+}
