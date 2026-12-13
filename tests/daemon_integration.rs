@@ -24,6 +24,7 @@ struct TestEnv {
     fake_mcp_persist_pages: bool,
     upload_file_cdp_fallback: bool,
     devtools: Vec<FakeDevTools>,
+    extra_env: Vec<(String, String)>,
 }
 
 struct FakeDevTools {
@@ -182,6 +183,7 @@ impl TestEnv {
             fake_mcp_persist_pages: false,
             upload_file_cdp_fallback: false,
             devtools: vec![devtools],
+            extra_env: Vec::new(),
         }
     }
 
@@ -190,7 +192,11 @@ impl TestEnv {
         command
             .env("HOME", &self.home)
             .env("CHROME_DEVTOOLS_MCP_COMMAND", fake_mcp_path())
-            .env("CHROME", "/nonexistent-chrome-for-tests");
+            .env("CHROME", "/nonexistent-chrome-for-tests")
+            // Never start a real sellaite desktop (sway) from the tests.
+            .env("CHROME_DEVTOOLS_SELLAITE_COMMAND", "")
+            .env_remove("CHROME_DEVTOOLS_DISPLAY")
+            .env_remove("CHROME_DEVTOOLS_CHROME_EXTRA_ARGS");
         if let Some(value) = self.session_ttl_secs {
             command.env("CHROME_DEVTOOLS_SESSION_IDLE_TTL_SECS", value.to_string());
         }
@@ -228,6 +234,9 @@ impl TestEnv {
             command.env("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK", "1");
         } else {
             command.env_remove("CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK");
+        }
+        for (key, value) in &self.extra_env {
+            command.env(key, value);
         }
         command
     }
@@ -401,6 +410,29 @@ impl Drop for TestEnv {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let daemons = self.home.join(".cache/chrome-devtools/daemons");
+        // A daemon restarted by the CLI and an on-demand sellaite supervisor are not children of
+        // the test; stop them by their recorded pids.
+        if let Ok(pid) = fs::read_to_string(daemons.join("default.pid")) {
+            let _ = Command::new("kill")
+                .arg(pid.trim())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(pid) = fs::read_to_string(daemons.join("default.sellaite.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .and_then(|value| value["SupervisorPid"].as_u64())
+        {
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = Command::new("pkill")
+            .args(["-f", "--"])
+            .arg(format!("{}/", self.home.display()))
+            .status();
         let _ = fs::remove_dir_all(&self.home);
     }
 }
@@ -420,7 +452,10 @@ fn fake_mcp_path() -> PathBuf {
 }
 
 fn spawn_fake_devtools() -> FakeDevTools {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    spawn_fake_devtools_on(TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
+fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -480,6 +515,26 @@ fn spawn_fake_devtools() -> FakeDevTools {
                 // loop on a single connection would leave subsequent /json requests unread.
                 let state = Arc::clone(&state_for_thread);
                 thread::spawn(move || handle_fake_cdp(stream, state, target_id));
+            } else if let Some(url) = request
+                .strip_prefix("PUT /json/new?")
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                let id = format!(
+                    "FAKENEW{}",
+                    state_for_thread.lock().unwrap().targets.len() + 1
+                );
+                state_for_thread.lock().unwrap().targets.push(FakeTarget {
+                    id: id.clone(),
+                    url: url.to_string(),
+                });
+                let body = format!(r#"{{"id":"{id}","type":"page","url":"{url}","title":""}}"#);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
             } else if let Some(query) = path.strip_prefix("/__fake/add?") {
                 let (id, url) = fake_query_pair(query, "id", "url");
                 state_for_thread
@@ -3361,4 +3416,522 @@ fn start_daemon_fails_before_spawning_when_wayland_display_is_missing() {
             .join(".cache/chrome-devtools/daemons/wl.sock")
             .exists()
     );
+}
+
+fn fake_chrome_server_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-chrome-server.sh")
+}
+
+fn fake_sellaite_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-sellaite.sh")
+}
+
+/// Serves fake DevTools on the port of every fake Chrome launch, until the test closes it.
+struct ChromeLaunches {
+    dump: PathBuf,
+    stop: Arc<AtomicBool>,
+    served: Arc<Mutex<HashMap<u16, (String, FakeDevTools)>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ChromeLaunches {
+    fn watch(dump: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let served: Arc<Mutex<HashMap<u16, (String, FakeDevTools)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop_for_thread = Arc::clone(&stop);
+        let served_for_thread = Arc::clone(&served);
+        let args_path = PathBuf::from(format!("{}.args", dump.display()));
+        let pid_path = PathBuf::from(format!("{}.pid", dump.display()));
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !stop_for_thread.load(Ordering::SeqCst) {
+                let port = fs::read_to_string(&args_path).ok().and_then(|args| {
+                    args.lines().find_map(|line| {
+                        line.strip_prefix("--remote-debugging-port=")?
+                            .parse::<u16>()
+                            .ok()
+                    })
+                });
+                // Like Chrome, a fake Chrome's DevTools port closes when it exits.
+                served_for_thread.lock().unwrap().retain(|_, (pid, _)| {
+                    Path::new(&format!("/proc/{pid}/cmdline")).exists()
+                        && fs::read(format!("/proc/{pid}/cmdline"))
+                            .is_ok_and(|cmdline| !cmdline.is_empty())
+                });
+                if let Some(port) = port.filter(|port| !seen.contains(port)) {
+                    let pid = fs::read_to_string(&pid_path)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let started = Instant::now();
+                    loop {
+                        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                            served_for_thread
+                                .lock()
+                                .unwrap()
+                                .insert(port, (pid, spawn_fake_devtools_on(listener)));
+                            break;
+                        }
+                        if started.elapsed() >= Duration::from_secs(5) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    seen.push(port);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            dump,
+            stop,
+            served,
+            handle: Some(handle),
+        }
+    }
+
+    fn launches(&self) -> usize {
+        fs::read_to_string(format!("{}.launches", self.dump.display()))
+            .map(|content| content.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn environ(&self) -> Vec<String> {
+        fs::read_to_string(&self.dump)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn args(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.args", self.dump.display()))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Simulates the user closing the Chrome window: Chrome exits and its port stops answering.
+    fn close_latest(&self) {
+        let pid = fs::read_to_string(format!("{}.pid", self.dump.display())).unwrap();
+        let _ = Command::new("kill").arg(pid.trim()).status();
+        let started = Instant::now();
+        while self
+            .served
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(served, _)| served == pid.trim())
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "fake Chrome {pid} kept running"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ChromeLaunches {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.served.lock().unwrap().clear();
+    }
+}
+
+/// A test environment with no Chrome running, the mock Chrome and the mock sellaite.
+fn sellaite_env(tag: &str) -> (TestEnv, ChromeLaunches, PathBuf) {
+    let mut env = TestEnv::new(tag);
+    env.devtools.clear();
+    let _ = fs::remove_file(env.home.join(".cache/chrome-devtools/daemons/default.port"));
+    let dump = env.home.join("chrome.env");
+    let root = env.home.join("sellaite");
+    env.extra_env = vec![
+        (
+            "CHROME".to_string(),
+            fake_chrome_server_path().display().to_string(),
+        ),
+        ("FAKE_CHROME_DUMP".to_string(), dump.display().to_string()),
+        (
+            "CHROME_DEVTOOLS_SELLAITE_COMMAND".to_string(),
+            fake_sellaite_path().display().to_string(),
+        ),
+        ("FAKE_SELLAITE_ROOT".to_string(), root.display().to_string()),
+        (
+            "CHROME_DEVTOOLS_CHROME_EXTRA_ARGS".to_string(),
+            "--fake-extra-flag".to_string(),
+        ),
+        ("DISPLAY".to_string(), ":0".to_string()),
+    ];
+    let launches = ChromeLaunches::watch(dump);
+    (env, launches, root)
+}
+
+fn profile_status(env: &TestEnv) -> serde_json::Value {
+    let (ok, value, output) =
+        env.run_json(&["profile", "get-profile-status", "--profile", "default"]);
+    assert!(ok, "get-profile-status failed: {output}");
+    value
+}
+
+fn sellaite_runtime_file(env: &TestEnv) -> PathBuf {
+    env.home
+        .join(".cache/chrome-devtools/daemons/default.sellaite.json")
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn assert_runs_in_sellaite(launches: &ChromeLaunches, root: &Path) -> String {
+    let desktop_id = read_lines(&root.join("started")).last().cloned().unwrap();
+    let socket = root.join(format!("sel.{desktop_id}/wayland-1"));
+    let environ = launches.environ();
+    assert!(
+        environ.contains(&format!("WAYLAND_DISPLAY={}", socket.display())),
+        "environ: {environ:?}"
+    );
+    assert!(
+        !environ.iter().any(|line| line.starts_with("DISPLAY=")),
+        "environ: {environ:?}"
+    );
+    let args = launches.args();
+    let extra = args.iter().position(|arg| arg == "--fake-extra-flag");
+    let ozone = args
+        .iter()
+        .position(|arg| arg == "--ozone-platform=wayland");
+    assert!(
+        extra.is_some() && ozone.is_some() && extra < ozone,
+        "args: {args:?}"
+    );
+    desktop_id
+}
+
+fn wait_path_gone(path: &Path) {
+    let started = Instant::now();
+    while path.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{} still exists",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn chrome_runs_in_an_on_demand_sellaite_desktop_by_default() {
+    let (mut env, launches, root) = sellaite_env("sel-default");
+    env.start_daemon();
+
+    let desktop_id = assert_runs_in_sellaite(&launches, &root);
+    let args = read_lines(&root.join("args"));
+    assert_eq!(args, vec!["mcp serve-mcp".to_string()]);
+    let requests = fs::read_to_string(root.join("requests")).unwrap();
+    assert!(
+        requests.contains(r#""arguments":{"width":1920,"height":1080,"xwayland":false}"#),
+        "requests: {requests}"
+    );
+    assert!(sellaite_runtime_file(&env).exists());
+
+    let status = profile_status(&env);
+    assert_eq!(status["Status"], "ready", "status: {status}");
+    assert_eq!(status["Display"], "sellaite", "status: {status}");
+    assert_eq!(status["SellaiteDesktopId"], desktop_id, "status: {status}");
+    assert_eq!(
+        status["WaylandDisplay"],
+        root.join(format!("sel.{desktop_id}/wayland-1"))
+            .display()
+            .to_string(),
+        "status: {status}"
+    );
+
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let eval = tool_call(
+        &mut stream,
+        900,
+        "evaluate_script",
+        serde_json::json!({"function": "() => location.href"}),
+    );
+    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    drop(stream);
+
+    let (ok, output) = env.run_cli(&["profile", "stop-profile", "--profile", "default", "--force"]);
+    assert!(ok, "stop-profile failed: {output}");
+    wait_path_gone(&root.join(format!("sel.{desktop_id}")));
+    wait_path_gone(&sellaite_runtime_file(&env));
+    assert_eq!(read_lines(&root.join("torn-down")), vec![desktop_id]);
+    let status = profile_status(&env);
+    assert_eq!(
+        status["Display"],
+        serde_json::Value::Null,
+        "status: {status}"
+    );
+    assert_eq!(status["SellaiteDesktopId"], serde_json::Value::Null);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_display_chrome_is_reused_and_sellaite_comes_back_after_it_closes() {
+    let (mut env, launches, root) = sellaite_env("sel-host");
+    let (ok, value, output) = env.run_json(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "host",
+    ]);
+    assert!(ok, "start-profile failed: {output}");
+    assert_eq!(value["Display"], "host", "{value}");
+    assert_eq!(value["Started"], true, "{value}");
+    assert_eq!(value["SellaiteDesktopId"], serde_json::Value::Null);
+    let environ = launches.environ();
+    assert!(environ.contains(&"DISPLAY=:0".to_string()), "{environ:?}");
+    assert!(
+        !environ
+            .iter()
+            .any(|line| line.starts_with("WAYLAND_DISPLAY=")
+                && line.contains(&root.display().to_string())),
+        "{environ:?}"
+    );
+    assert!(
+        !launches
+            .args()
+            .iter()
+            .any(|arg| arg.starts_with("--ozone-platform")),
+        "{:?}",
+        launches.args()
+    );
+    assert!(!root.join("args").exists(), "sellaite must not run");
+
+    // The same request reuses the host Chrome.
+    let (ok, value, output) = env.run_json(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "host",
+    ]);
+    assert!(ok, "start-profile failed: {output}");
+    assert_eq!(value["Reused"], true, "{value}");
+
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let eval = tool_call(
+        &mut stream,
+        910,
+        "evaluate_script",
+        serde_json::json!({"function": "() => location.href"}),
+    );
+    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    drop(stream);
+    env.close_session(&session);
+    assert_eq!(launches.launches(), 1);
+    assert_eq!(profile_status(&env)["Display"], "host");
+
+    // The user closes the host window; the next command brings Chrome back in sellaite.
+    launches.close_latest();
+    let session = env.create_session();
+    assert_eq!(launches.launches(), 2);
+    assert_runs_in_sellaite(&launches, &root);
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let eval = tool_call(
+        &mut stream,
+        911,
+        "evaluate_script",
+        serde_json::json!({"function": "() => location.href"}),
+    );
+    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    drop(stream);
+    assert_eq!(profile_status(&env)["Display"], "sellaite");
+
+    // Once more through new-tab, which also heals a daemon whose Chrome is gone.
+    env.close_session(&session);
+    launches.close_latest();
+    let (ok, output) = env.run_cli(&["profile", "new-tab", "--profile", "default"]);
+    assert!(ok, "new-tab failed: {output}");
+    assert_eq!(launches.launches(), 3);
+    assert_eq!(profile_status(&env)["Display"], "sellaite");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn start_profile_switches_an_idle_sellaite_chrome_to_the_host_display() {
+    let (env, launches, root) = sellaite_env("sel-switch-idle");
+    let (ok, value, output) = env.run_json(&["profile", "start-profile", "--profile", "default"]);
+    assert!(ok, "start-profile failed: {output}");
+    assert_eq!(value["Display"], "sellaite", "{value}");
+    let desktop_id = assert_runs_in_sellaite(&launches, &root);
+
+    let (ok, value, output) = env.run_json(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "host",
+    ]);
+    assert!(ok, "switch failed: {output}");
+    assert_eq!(value["Display"], "host", "{value}");
+    assert_eq!(value["Switched"], true, "{value}");
+    assert_eq!(value["SwitchedFrom"], "sellaite", "{value}");
+    assert_eq!(value["DaemonRestarted"], false, "{value}");
+    assert_eq!(
+        read_lines(&root.join("torn-down")),
+        vec![desktop_id.clone()]
+    );
+    assert!(!root.join(format!("sel.{desktop_id}")).exists());
+    assert!(!sellaite_runtime_file(&env).exists());
+    assert_eq!(launches.launches(), 2);
+
+    let (ok, output) = env.run_cli(&["profile", "stop-profile", "--profile", "default"]);
+    assert!(ok, "stop-profile failed: {output}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn start_profile_refuses_to_switch_under_sessions_without_force() {
+    let (mut env, launches, root) = sellaite_env("sel-switch-busy");
+    env.start_daemon();
+    let desktop_id = assert_runs_in_sellaite(&launches, &root);
+    let session = env.create_session();
+
+    let (ok, output) = env.run_cli(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "host",
+    ]);
+    assert!(!ok, "switch should be refused: {output}");
+    assert!(output.contains("active session(s)"), "{output}");
+    assert!(output.contains("runs on the sellaite display"), "{output}");
+    assert_eq!(profile_status(&env)["Display"], "sellaite");
+    assert_eq!(env.session_ids(), vec![session]);
+
+    let (ok, value, output) = env.run_json(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "host",
+        "--force",
+    ]);
+    assert!(ok, "forced switch failed: {output}");
+    assert_eq!(value["Display"], "host", "{value}");
+    assert_eq!(value["DaemonRestarted"], true, "{value}");
+    assert_eq!(read_lines(&root.join("torn-down")), vec![desktop_id]);
+    assert!(env.session_ids().is_empty());
+    let status = env.daemon_status();
+    assert_eq!(status["Chrome"], "ready", "{status}");
+    let next = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &next);
+    let eval = tool_call(
+        &mut stream,
+        920,
+        "evaluate_script",
+        serde_json::json!({"function": "() => location.href"}),
+    );
+    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    assert_eq!(launches.launches(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failing_sellaite_desktop_fails_fast_without_the_host_display() {
+    let (mut env, launches, root) = sellaite_env("sel-fail");
+    env.extra_env
+        .push(("FAKE_SELLAITE_FAIL".to_string(), "1".to_string()));
+
+    let started = Instant::now();
+    let (ok, output) = env.run_cli(&["profile", "start-profile", "--profile", "default"]);
+    assert!(!ok, "start-profile should fail: {output}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(output.contains("fake sway failed to start"), "{output}");
+    assert!(
+        output.contains("sellaite Chrome supervisor exited"),
+        "{output}"
+    );
+    assert_eq!(launches.launches(), 0, "Chrome must not start");
+    assert!(read_lines(&root.join("torn-down")).len() == 1);
+    assert!(!sellaite_runtime_file(&env).exists());
+
+    // Display sellaite never falls back to the host display when sellaite is missing.
+    env.extra_env
+        .retain(|(key, _)| key != "CHROME_DEVTOOLS_SELLAITE_COMMAND");
+    env.extra_env.push((
+        "CHROME_DEVTOOLS_SELLAITE_COMMAND".to_string(),
+        String::new(),
+    ));
+    let (ok, output) = env.run_cli(&[
+        "profile",
+        "start-profile",
+        "--profile",
+        "default",
+        "--display",
+        "sellaite",
+    ]);
+    assert!(!ok, "start-profile should fail: {output}");
+    assert!(output.contains("needs the sellaite command"), "{output}");
+    assert_eq!(launches.launches(), 0, "Chrome must not start");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_wayland_display_wins_over_on_demand_sellaite() {
+    let (mut env, launches, root) = sellaite_env("sel-configured");
+    let socket = env.home.join("wayland-static");
+    fs::write(&socket, "").unwrap();
+    fs::write(
+        env.home.join(".config/chrome-devtools/config.toml"),
+        format!(
+            "[[profiles]]\nname = \"default\"\nwayland_display = \"{}\"\n",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    env.start_daemon();
+
+    let environ = launches.environ();
+    assert!(
+        environ.contains(&format!("WAYLAND_DISPLAY={}", socket.display())),
+        "{environ:?}"
+    );
+    assert!(!environ.iter().any(|line| line.starts_with("DISPLAY=")));
+    assert!(
+        launches
+            .args()
+            .contains(&"--ozone-platform=wayland".to_string())
+    );
+    assert!(!root.join("args").exists(), "sellaite must not run");
+    let status = profile_status(&env);
+    assert_eq!(status["Display"], "sellaite", "{status}");
+    assert_eq!(status["SellaiteDesktopId"], serde_json::Value::Null);
+    assert_eq!(status["WaylandDisplay"], socket.display().to_string());
+    let (ok, output) = env.run_cli(&["profile", "stop-profile", "--profile", "default", "--force"]);
+    assert!(ok, "{output}");
 }

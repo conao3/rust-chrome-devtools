@@ -50,6 +50,7 @@ npx skills add ./rust-chrome-devtools
 - If the config file is missing on startup, the CLI creates a `default` profile using `~/.config/chrome-devtools/profiles/default`.
 - `user_data_dir` is optional; when omitted, it defaults to `~/.config/chrome-devtools/profiles/<profile-name>`.
 - `wayland_display` is optional; when set, the profile's Chrome runs on that Wayland compositor socket instead of the caller's display (see Configuration).
+- Without `wayland_display`, on Linux with `sellaite` in `PATH`, the CLI runs the profile's Chrome inside an on-demand sellaite desktop that exists only while that Chrome runs. `profile start-profile --display host` runs it on your own screen instead; see Display.
 - Prefer `user_data_dir` values under `~/.config/chrome-devtools/profiles/<profile-name>` so Chrome profile data stays with the tool config.
 - The CLI may execute `chrome-devtools-mcp` internally for a selected profile.
 - MCP JSON-RPC input and output are routed through one long-lived per-profile daemon by default.
@@ -83,6 +84,8 @@ The deprecated `port` key is ignored with a warning; any other key is rejected w
 
 Environment overrides:
 
+- `CHROME_DEVTOOLS_DISPLAY`: display mode used when a command has to launch Chrome: `auto` (default), `sellaite` or `host`. See Display.
+- `CHROME_DEVTOOLS_SELLAITE_COMMAND`: the `sellaite` binary (a path or a name looked up in `PATH`). An empty value turns on-demand sellaite off. Default: `sellaite` from `PATH` on Linux.
 - `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB`: Node heap limit for the daemon-owned `chrome-devtools-mcp` process. Default: `2048`.
 - `CHROME_DEVTOOLS_CONTROL_WARN_LATENCY_MS`: control command warn threshold. Default: `1000`.
 - `CHROME_DEVTOOLS_FORWARD_WARN_LATENCY_MS`: MCP forward warn threshold. Default: `30000`.
@@ -93,6 +96,30 @@ Environment overrides:
 Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size — pages with 100k+ nodes can take minutes. Timing out early does not help: chrome-devtools-mcp does not abort a cancelled tool call and holds its internal tool mutex until the call finishes, so subsequent tools of the same daemon queue behind it anyway. That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
 
 Chrome is always launched with `--disable-features=PasswordLeakDetection`: the native "Change your password" dialog is invisible to MCP snapshots and blocks page input, which makes automated actions appear to hang. Chrome flags only apply when the daemon starts a new Chrome process — an already-running Chrome for the profile is reused as-is, so after upgrading run `chrome-devtools daemon stop-daemon --profile <name>` followed by `chrome-devtools profile stop-profile --profile <name>` (kills Chrome) once.
+
+## Display
+
+Chrome of a profile runs on one of these displays, chosen when Chrome is launched:
+
+- **Configured Wayland socket.** A profile with `wayland_display` always uses that socket, as described under Configuration.
+- **On-demand sellaite desktop** (default on Linux when `sellaite` is found). The CLI starts a hidden supervisor, `chrome-devtools daemon run-sellaite-chrome`, in the Chrome scope (`chrome-devtools-<profile>-chrome-<n>.scope`). It runs `sellaite mcp serve-mcp`, calls `start_desktop` (1920x1080, no Xwayland), and launches Chrome with `WAYLAND_DISPLAY=<XdgRuntimeDir>/<WaylandDisplay>`, without `DISPLAY` and with `--ozone-platform=wayland` (after `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`). It records the desktop in `~/.cache/chrome-devtools/daemons/<profile>.sellaite.json`. When Chrome exits (window closed, crash, `profile stop-profile`), the supervisor closes sellaite's stdin, sellaite stops sway, wayvnc and `/tmp/sel.<Id>`, and the record is removed. No systemd unit is needed. Because the supervisor lives in the Chrome scope, `daemon stop-daemon` and a daemon upgrade leave the desktop and Chrome running. On SIGTERM or SIGINT it stops Chrome first and then the desktop. If sellaite cannot start a desktop, the command that launches Chrome fails at once with the end of the Chrome log; it never falls back to the host display.
+- **Host display.** Chrome opens on the caller's screen with the caller's `DISPLAY` / `WAYLAND_DISPLAY`. On Linux, when neither is set and `/tmp/.X11-unix/X0` exists, `DISPLAY=:0` is set, so commands run over SSH or by agents open on the X11 desktop. This is the default on macOS and on Linux without sellaite.
+
+To use a profile on your own screen, run:
+
+```sh
+chrome-devtools profile start-profile --profile conao3 --display host
+```
+
+While that window is open, every command (`session create-session`, `mcp run-batch`, `profile new-tab`, ...) reuses it. After you close it, the next command launches Chrome in an on-demand sellaite desktop again. A running daemon does this as well: `session create-session` and `profile new-tab` restart a Chrome that is gone before they answer.
+
+`profile start-profile --profile <name> [--display auto|sellaite|host] [--force]`:
+
+- Chrome not running: launches it on the requested display (`--display` defaults to `CHROME_DEVTOOLS_DISPLAY`, else `auto`).
+- Chrome running on the requested display, or `--display auto`: reuses it (`"Reused": true`).
+- Chrome running on another display: restarts it on the requested one (`"Switched": true`, `"SwitchedFrom"`). The CLI stops the daemon, stops Chrome and waits until Chrome and its sellaite desktop are gone, launches Chrome, then starts the daemon again (`"DaemonRestarted": true`). While the daemon holds sessions this is refused unless `--force`, which drops those sessions.
+
+`profile get-profile-status` reports `Display` (`sellaite`, `host`, or `null` while Chrome is not running), `SellaiteDesktopId` (the on-demand desktop, else `null`) and `WaylandDisplay` (the socket Chrome uses, or the configured `wayland_display`). A `<profile>.sellaite.json` whose supervisor is gone is removed when the status is read.
 
 ## Daemon-native tools
 
@@ -147,6 +174,7 @@ chrome-devtools daemon get-daemon-status [--profile default]
 chrome-devtools daemon stop-daemon --profile default [--force]
 chrome-devtools profile list-profiles
 chrome-devtools profile get-profile-status --profile default
+chrome-devtools profile start-profile --profile default [--display auto|sellaite|host] [--force]
 chrome-devtools profile new-tab --profile default [--url <url>]
 chrome-devtools profile stop-profile --profile default [--force]
 ```

@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::display::*;
 use crate::lock::*;
 use crate::router::*;
 use std::env;
@@ -136,7 +137,7 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
     }
 
     if reusable_chrome_port(profile)?.is_none() {
-        profile_wayland_display(profile)?;
+        resolve_launch_target(profile, default_display_mode()?)?;
     }
 
     let dir = daemon_dir()?;
@@ -668,7 +669,7 @@ fn has_systemd_user_manager() -> bool {
             .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
 }
 
-fn own_scope_command(program: &Path, profile_name: &str, role: &str) -> Command {
+pub(crate) fn own_scope_command(program: &Path, profile_name: &str, role: &str) -> Command {
     if !has_systemd_user_manager() {
         return Command::new(program);
     }
@@ -715,7 +716,7 @@ pub(crate) fn apply_wayland_display(command: &mut Command, wayland_display: Opti
     }
 }
 
-fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, String> {
+pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, String> {
     if let Some(port) = read_runtime_port(profile) {
         if is_devtools_ready(port) {
             return Ok(Some(port));
@@ -732,43 +733,134 @@ fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, String> {
     Ok(None)
 }
 
+/// Starts Chrome for the profile unless one already answers, in the display mode given by
+/// CHROME_DEVTOOLS_DISPLAY (auto by default).
 pub(crate) fn ensure_chrome(profile: &Profile) -> Result<(), String> {
+    ensure_chrome_with_display(profile, default_display_mode()?)
+}
+
+pub(crate) fn ensure_chrome_with_display(
+    profile: &Profile,
+    mode: DisplayMode,
+) -> Result<(), String> {
     if reusable_chrome_port(profile)?.is_some() {
         return Ok(());
     }
+    let target = resolve_launch_target(profile, mode)?;
+    launch_chrome(profile, &target).map(|_| ())
+}
 
-    let wayland_display = profile_wayland_display(profile)?;
+pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<u16, String> {
     let port = pick_free_port()?;
-    let chrome = env::var("CHROME").unwrap_or_else(|_| default_chrome_binary());
     let user_data_dir = expand_home(&profile.user_data_dir)?;
     let log = open_chrome_log(profile)?;
     let log_for_stderr = log
         .try_clone()
         .map_err(|error| format!("failed to clone Chrome log handle: {error}"))?;
 
-    let mut command = own_scope_command(Path::new(&chrome), &profile.name, "chrome");
-    command
-        .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg(format!("--user-data-dir={}", user_data_dir.display()))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-features=PasswordLeakDetection")
-        .args(chrome_extra_args(
-            env::var("CHROME_DEVTOOLS_CHROME_EXTRA_ARGS")
-                .ok()
-                .as_deref(),
-        ));
-    apply_wayland_display(&mut command, wayland_display.as_deref());
-    command
+    let mut command = match target {
+        LaunchTarget::OnDemandSellaite(_) => {
+            let current_exe = env::current_exe()
+                .map_err(|error| format!("failed to locate current executable: {error}"))?;
+            let mut command = own_scope_command(&current_exe, &profile.name, "chrome");
+            command
+                .arg("daemon")
+                .arg("run-sellaite-chrome")
+                .arg("--profile")
+                .arg(&profile.name)
+                .arg("--port")
+                .arg(port.to_string())
+                .process_group(0);
+            command
+        }
+        LaunchTarget::Host | LaunchTarget::ExternalWayland(_) => {
+            let chrome = chrome_program();
+            let mut command = own_scope_command(Path::new(&chrome), &profile.name, "chrome");
+            command.args(chrome_args(port, &user_data_dir));
+            match target {
+                LaunchTarget::ExternalWayland(path) => {
+                    apply_wayland_display(&mut command, Some(path))
+                }
+                _ => apply_host_display(&mut command),
+            }
+            command
+        }
+    };
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_for_stderr))
         .spawn()
-        .map_err(|error| format!("failed to start Chrome: {error}"))?;
+        .map_err(|error| match target {
+            LaunchTarget::OnDemandSellaite(_) => {
+                format!("failed to start the sellaite Chrome supervisor: {error}")
+            }
+            _ => format!("failed to start Chrome: {error}"),
+        })?;
 
-    wait_for_devtools(port, Duration::from_secs(30))?;
-    write_runtime_port(profile, port)
+    let supervised = matches!(target, LaunchTarget::OnDemandSellaite(_));
+    let ready = wait_for_chrome_start(port, &mut child, supervised, DEVTOOLS_READY_TIMEOUT);
+    if let Err(reason) = ready {
+        if supervised && matches!(child.try_wait(), Ok(None)) {
+            send_sigterm(child.id());
+        }
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let log_path = chrome_log_path(profile)?;
+        return Err(format!(
+            "{reason}; Chrome log {}:\n{}",
+            log_path.display(),
+            log_tail(&log_path, 20)
+        ));
+    }
+    // Reap the child when it exits, so a long-lived daemon keeps no zombie.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    write_runtime_port(profile, port)?;
+    Ok(port)
+}
+
+pub(crate) const DEVTOOLS_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for the DevTools port, failing as soon as the spawned process exits: the supervisor of
+/// an on-demand desktop on any exit, Chrome itself on a failed exit.
+fn wait_for_chrome_start(
+    port: u16,
+    child: &mut Child,
+    supervised: bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if is_devtools_ready(port) {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if supervised {
+                return Err(format!(
+                    "the sellaite Chrome supervisor exited with {status} before Chrome DevTools became ready on port {port}"
+                ));
+            }
+            if !status.success() {
+                return Err(format!(
+                    "Chrome exited with {status} before DevTools became ready on port {port}"
+                ));
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "Chrome DevTools did not become ready on port {port} within {} seconds",
+        timeout.as_secs()
+    ))
+}
+
+pub(crate) fn log_tail(path: &Path, lines: usize) -> String {
+    let content = fs::read_to_string(path).unwrap_or_default();
+    let all = content.lines().collect::<Vec<_>>();
+    all[all.len().saturating_sub(lines)..].join("\n")
 }
 
 pub(crate) fn exec_mcp(profile: &Profile) -> Result<(), String> {
@@ -953,22 +1045,6 @@ pub(crate) fn stop_profile(profile: &Profile) -> Result<bool, String> {
         Some(1) => Ok(false),
         _ => Err(format!("pkill exited with {status}")),
     }
-}
-
-pub(crate) fn wait_for_devtools(port: u16, timeout: Duration) -> Result<(), String> {
-    let started = Instant::now();
-
-    while started.elapsed() < timeout {
-        if is_devtools_ready(port) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-
-    Err(format!(
-        "Chrome DevTools did not become ready on port {port} within {} seconds",
-        timeout.as_secs()
-    ))
 }
 
 pub(crate) fn is_devtools_ready(port: u16) -> bool {

@@ -786,6 +786,10 @@ pub(crate) enum RouterRequest {
         pages: Vec<PageCleanup>,
         response: mpsc::Sender<Result<(), String>>,
     },
+    /// Only runs the self-heal every request runs first, and answers with the Chrome port.
+    EnsureReady {
+        response: mpsc::Sender<Result<u16, String>>,
+    },
 }
 
 #[derive(Default)]
@@ -925,16 +929,20 @@ impl RouterHandle {
             let mut abandoned_ids = HashMap::new();
             for request in receiver {
                 queued_for_router.fetch_sub(1, Ordering::SeqCst);
-                if let Err(error) = ensure_runtime_ready(
+                let ready = ensure_runtime_ready(
                     &profile,
                     &mut runtime,
                     &sessions,
                     &mut next_id,
                     &mut abandoned_ids,
-                ) {
+                );
+                if let Err(error) = &ready {
                     eprintln!("warning: failed to self-heal MCP runtime: {error}");
                 }
                 match request {
+                    RouterRequest::EnsureReady { response } => {
+                        let _ = response.send(ready.map(|()| runtime.port));
+                    }
                     RouterRequest::Forward {
                         line,
                         session_id,
@@ -1074,6 +1082,21 @@ impl RouterHandle {
             )));
         }
         Ok(response_rx)
+    }
+
+    /// Makes the router restart Chrome and the MCP process when Chrome is gone, and waits for it.
+    pub(crate) fn ensure_ready(&self) -> Result<u16, String> {
+        let (response_tx, response_rx) = mpsc::channel();
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if let Err(error) = self.sender.send(RouterRequest::EnsureReady {
+            response: response_tx,
+        }) {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            return Err(format!("failed to queue the Chrome check: {error}"));
+        }
+        response_rx
+            .recv()
+            .map_err(|error| format!("router dropped the Chrome check: {error}"))?
     }
 
     pub(crate) fn queued_requests(&self) -> usize {
@@ -3583,8 +3606,23 @@ pub(crate) fn handle_control_command(
             Ok(ControlOutcome::StopDaemon)
         }
         "session_create" => {
+            // Chrome may be gone (e.g. the user closed its window). Restart it before minting the
+            // session, so the respawn does not drop the new session on its first request.
+            if !current_port(profile).is_some_and(is_devtools_ready) {
+                if let Err(error) = router.ensure_ready() {
+                    write_control_line(stream, &format!("error=Chrome is unavailable: {error}"))?;
+                    return Ok(ControlOutcome::CloseConnection);
+                }
+            }
             let state = lock_sessions(sessions)?.create();
             write_control_line(stream, &format_session_line(&state))?;
+            Ok(ControlOutcome::CloseConnection)
+        }
+        "ensure_chrome" => {
+            match router.ensure_ready() {
+                Ok(port) => write_control_line(stream, &format!("chrome=ready port={port}"))?,
+                Err(error) => write_control_line(stream, &format!("error={error}"))?,
+            }
             Ok(ControlOutcome::CloseConnection)
         }
         "session_list" => {

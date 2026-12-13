@@ -3,6 +3,7 @@ use crate::cdp::*;
 use crate::cli::*;
 use crate::config::*;
 use crate::daemon::*;
+use crate::display::*;
 use crate::lock::*;
 use crate::router::*;
 use std::collections::HashMap;
@@ -1263,4 +1264,174 @@ fn page_scoped_arguments_must_be_an_object() {
             "arguments {arguments} must be refused"
         );
     }
+}
+
+#[test]
+fn display_mode_parses_env_values() {
+    assert_eq!(DisplayMode::parse("").unwrap(), DisplayMode::Auto);
+    assert_eq!(DisplayMode::parse("auto").unwrap(), DisplayMode::Auto);
+    assert_eq!(
+        DisplayMode::parse("sellaite").unwrap(),
+        DisplayMode::Sellaite
+    );
+    assert_eq!(DisplayMode::parse(" host ").unwrap(), DisplayMode::Host);
+    let error = DisplayMode::parse("x11").unwrap_err();
+    assert!(error.contains("CHROME_DEVTOOLS_DISPLAY=x11"), "{error}");
+}
+
+fn sellaite_bin() -> PathBuf {
+    PathBuf::from("/usr/bin/sellaite")
+}
+
+#[test]
+fn auto_display_prefers_on_demand_sellaite_on_linux() {
+    assert_eq!(
+        decide_launch_target(DisplayMode::Auto, None, Ok(Some(sellaite_bin())), true).unwrap(),
+        LaunchTarget::OnDemandSellaite(sellaite_bin())
+    );
+    assert_eq!(
+        decide_launch_target(DisplayMode::Auto, None, Ok(None), true).unwrap(),
+        LaunchTarget::Host
+    );
+    assert_eq!(
+        decide_launch_target(DisplayMode::Auto, None, Ok(Some(sellaite_bin())), false).unwrap(),
+        LaunchTarget::Host
+    );
+}
+
+#[test]
+fn configured_wayland_display_wins_in_auto_and_sellaite_modes() {
+    let socket = PathBuf::from("/run/user/1000/sellaite-chrome/wayland-0");
+    for mode in [DisplayMode::Auto, DisplayMode::Sellaite] {
+        assert_eq!(
+            decide_launch_target(
+                mode,
+                Some(Ok(socket.clone())),
+                Ok(Some(sellaite_bin())),
+                true
+            )
+            .unwrap(),
+            LaunchTarget::ExternalWayland(socket.clone())
+        );
+        let error = decide_launch_target(
+            mode,
+            Some(Err("wayland_display missing".to_string())),
+            Ok(Some(sellaite_bin())),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error, "wayland_display missing");
+    }
+}
+
+#[test]
+fn explicit_sellaite_never_falls_back_to_the_host() {
+    let error = decide_launch_target(DisplayMode::Sellaite, None, Ok(None), true).unwrap_err();
+    assert!(error.contains("needs the sellaite command"), "{error}");
+    let error = decide_launch_target(
+        DisplayMode::Sellaite,
+        None,
+        Err("CHROME_DEVTOOLS_SELLAITE_COMMAND=/nope was not found".to_string()),
+        true,
+    )
+    .unwrap_err();
+    assert!(error.contains("/nope"), "{error}");
+}
+
+#[test]
+fn host_display_ignores_sellaite_and_wayland_display() {
+    let socket = PathBuf::from("/run/user/1000/sellaite-chrome/wayland-0");
+    assert_eq!(
+        decide_launch_target(
+            DisplayMode::Host,
+            Some(Ok(socket)),
+            Ok(Some(sellaite_bin())),
+            true
+        )
+        .unwrap(),
+        LaunchTarget::Host
+    );
+}
+
+#[test]
+fn host_display_falls_back_to_x11_zero_only_without_any_display() {
+    use std::ffi::OsStr;
+    assert_eq!(host_display_fallback(None, None, true, true), Some(":0"));
+    assert_eq!(
+        host_display_fallback(Some(OsStr::new("")), Some(OsStr::new("")), true, true),
+        Some(":0")
+    );
+    assert_eq!(
+        host_display_fallback(Some(OsStr::new(":1")), None, true, true),
+        None
+    );
+    assert_eq!(
+        host_display_fallback(None, Some(OsStr::new("wayland-0")), true, true),
+        None
+    );
+    assert_eq!(host_display_fallback(None, None, false, true), None);
+    assert_eq!(host_display_fallback(None, None, true, false), None);
+}
+
+#[test]
+fn start_desktop_response_yields_the_wayland_socket() {
+    let response = serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{
+        "type": "text",
+        "text": "{\"Height\":1080,\"Id\":\"ePH8d0\",\"WaylandDisplay\":\"wayland-1\",\"Width\":1920,\"XdgRuntimeDir\":\"/tmp/sel.ePH8d0\"}"
+    }]}});
+    let desktop = parse_start_desktop_response(&response).unwrap();
+    assert_eq!(desktop.id, "ePH8d0");
+    assert_eq!(
+        desktop.wayland_socket(),
+        PathBuf::from("/tmp/sel.ePH8d0/wayland-1")
+    );
+
+    let structured = serde_json::json!({"result": {"content": [], "structuredContent": {
+        "Id": "abc", "WaylandDisplay": "/abs/wayland-2", "XdgRuntimeDir": "/tmp/sel.abc"
+    }}});
+    let desktop = parse_start_desktop_response(&structured).unwrap();
+    assert_eq!(desktop.wayland_socket(), PathBuf::from("/abs/wayland-2"));
+}
+
+#[test]
+fn start_desktop_errors_are_reported() {
+    let tool_error = serde_json::json!({"result": {"isError": true, "content": [
+        {"type": "text", "text": "sway failed"}
+    ]}});
+    let error = parse_start_desktop_response(&tool_error).unwrap_err();
+    assert!(error.contains("sway failed"), "{error}");
+
+    let rpc_error = serde_json::json!({"error": {"code": -32601, "message": "no tool"}});
+    let error = parse_start_desktop_response(&rpc_error).unwrap_err();
+    assert!(error.contains("no tool"), "{error}");
+
+    let missing = serde_json::json!({"result": {"content": [{"type": "text", "text": "{}"}]}});
+    let error = parse_start_desktop_response(&missing).unwrap_err();
+    assert!(error.contains("lacks Id"), "{error}");
+}
+
+#[test]
+fn sellaite_runtime_roundtrips_through_json() {
+    let runtime = SellaiteRuntime {
+        desktop_id: "ePH8d0".to_string(),
+        xdg_runtime_dir: "/tmp/sel.ePH8d0".to_string(),
+        wayland_display: "/tmp/sel.ePH8d0/wayland-1".to_string(),
+        supervisor_pid: 42,
+        chrome_pid: Some(43),
+    };
+    assert_eq!(
+        SellaiteRuntime::from_json(&runtime.to_json()),
+        Some(runtime)
+    );
+    assert_eq!(SellaiteRuntime::from_json(&serde_json::json!({})), None);
+}
+
+#[test]
+fn display_mode_wanted_kind_accepts_any_display_in_auto() {
+    assert_eq!(DisplayMode::Auto.wanted_kind(), None);
+    assert_eq!(
+        DisplayMode::Sellaite.wanted_kind(),
+        Some(DisplayKind::Sellaite)
+    );
+    assert_eq!(DisplayMode::Host.wanted_kind(), Some(DisplayKind::Host));
 }

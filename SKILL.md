@@ -85,13 +85,22 @@ name = "conao3"
 wayland_display = "/run/user/1000/sellaite-chrome/wayland-0"
 ```
 
-With it set, Chrome is launched with `WAYLAND_DISPLAY=<path>`, without `DISPLAY`, and with `--ozone-platform=wayland`, whatever `DISPLAY` the agent has. Do not prefix the commands with `DISPLAY=:0` or `env -u DISPLAY` for such a profile. If the socket is missing, `daemon start-daemon` and the first command that has to launch Chrome fail with `wayland_display <path> of profile <name> does not exist; the systemd user unit sellaite-chrome-desktop must be running ...`; start that unit (`systemctl --user start sellaite-chrome-desktop`) and retry. `profile list-profiles` shows the value as `WaylandDisplay`.
+Without `wayland_display`, on Linux with `sellaite` in `PATH`, the CLI runs the profile's Chrome in an on-demand sellaite desktop. The desktop is created when Chrome is launched and removed when Chrome exits; no systemd unit is involved. Profiles do not need to be split into a screen profile and a sellaite profile. To use a profile on your own screen, run:
+
+```sh
+chrome-devtools profile start-profile --profile conao3 --display host
+```
+
+Every command reuses that window while it is open. Once you close it, the next command launches Chrome in sellaite again. `profile start-profile` restarts a Chrome that runs on another display, and refuses while the daemon holds sessions unless `--force`. `--display sellaite` switches back to sellaite. `profile get-profile-status` reports `Display` (`sellaite`, `host` or `null`), `SellaiteDesktopId` and `WaylandDisplay`. `CHROME_DEVTOOLS_DISPLAY=auto|sellaite|host` sets the default display mode, and `CHROME_DEVTOOLS_SELLAITE_COMMAND` names the sellaite binary (empty turns sellaite off). If sellaite cannot start a desktop, the command fails at once with the end of `~/.cache/chrome-devtools/daemons/<profile>.chrome.log`; it never falls back to the host display.
+
+With `wayland_display` set, Chrome is launched with `WAYLAND_DISPLAY=<path>`, without `DISPLAY`, and with `--ozone-platform=wayland`, whatever `DISPLAY` the agent has. Do not prefix the commands with `DISPLAY=:0` or `env -u DISPLAY` for such a profile. If the socket is missing, `daemon start-daemon` and the first command that has to launch Chrome fail with `wayland_display <path> of profile <name> does not exist; the systemd user unit sellaite-chrome-desktop must be running ...`; start that unit (`systemctl --user start sellaite-chrome-desktop`) and retry. `profile list-profiles` shows the value as `WaylandDisplay`.
 
 Check profiles before operating:
 
 ```sh
 chrome-devtools profile list-profiles
 chrome-devtools profile get-profile-status --profile conao3
+chrome-devtools profile start-profile --profile conao3 --display host
 chrome-devtools profile new-tab --profile conao3 [--url https://example.com]
 ```
 
@@ -287,4 +296,6 @@ chrome-devtools profile stop-profile --profile conao3
 - When Chrome exits unexpectedly, read `~/.cache/chrome-devtools/daemons/<profile>.chrome.log.1` (the previous Chrome's output) for the `FATAL` line.
 - If login state is missing, verify the profile name and `user_data_dir`; login cookies are profile-specific.
 - If a command fails with `wayland_display ... does not exist`, the compositor of the profile is not running. Start the systemd user unit `sellaite-chrome-desktop` and retry; the CLI does not fall back to `DISPLAY`.
+- If launching Chrome fails with `the sellaite Chrome supervisor exited ...`, the error quotes the end of the Chrome log and sellaite's message. Fix sellaite, or run `profile start-profile --display host` to use your own screen.
+- If you closed a Chrome window opened with `--display host`, just continue: the next command starts Chrome in sellaite. Sessions that had a tab in the closed Chrome are gone; mint a new one.
 - If `mcp run-batch` reports `unknown step type`, check the `Type` field; only `tool` and `sleep_ms` are supported.

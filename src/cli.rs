@@ -1,6 +1,7 @@
 use crate::batch::*;
 use crate::config::*;
 use crate::daemon::*;
+use crate::display::*;
 use crate::error::{Result, other, target};
 use crate::grammar;
 use crate::lock::*;
@@ -135,6 +136,9 @@ enum DaemonCommand {
     /// Run the daemon in the foreground (spawned by start-daemon)
     #[command(name = "run-daemon", hide = true)]
     Run(ProfileArgs),
+    /// Run Chrome inside an on-demand sellaite desktop and tear the desktop down when Chrome exits (spawned by the daemon)
+    #[command(name = "run-sellaite-chrome", hide = true)]
+    RunSellaiteChrome(RunSellaiteChromeArgs),
 }
 
 #[derive(Subcommand)]
@@ -142,9 +146,12 @@ enum ProfileCommand {
     /// List the profiles defined in the config file
     #[command(name = "list-profiles")]
     List,
-    /// Show whether the Chrome DevTools endpoint of the profile responds
+    /// Show whether the Chrome DevTools endpoint of the profile responds and which display Chrome is on
     #[command(name = "get-profile-status")]
     Status(ProfileArgs),
+    /// Start the profile's Chrome on the given display, or switch a running Chrome to it (restarts Chrome; refused while daemon sessions exist unless --force)
+    #[command(name = "start-profile")]
+    Start(StartProfileArgs),
     /// Stop the Chrome bound to the profile. Refused while the profile daemon runs unless --force
     #[command(name = "stop-profile")]
     Stop(ForceArgs),
@@ -198,6 +205,32 @@ struct ForceArgs {
     /// Refuse to stop while other agents may be using it (default)
     #[arg(long, overrides_with = "force")]
     no_force: bool,
+}
+
+#[derive(Args)]
+struct StartProfileArgs {
+    /// Profile name from ~/.config/chrome-devtools/config.toml
+    #[arg(long)]
+    profile: String,
+    /// Display to run Chrome on: auto (reuse a running Chrome; else wayland_display, on-demand sellaite, or host), sellaite, or host (your own screen). Defaults to CHROME_DEVTOOLS_DISPLAY, else auto
+    #[arg(long, value_enum)]
+    display: Option<DisplayMode>,
+    /// Switch even while the daemon holds sessions (their sessions are destroyed)
+    #[arg(long, overrides_with = "no_force")]
+    force: bool,
+    /// Refuse to switch while the daemon holds sessions (default)
+    #[arg(long, overrides_with = "force")]
+    no_force: bool,
+}
+
+#[derive(Args)]
+struct RunSellaiteChromeArgs {
+    /// Profile name from ~/.config/chrome-devtools/config.toml
+    #[arg(long)]
+    profile: String,
+    /// Chrome remote debugging port
+    #[arg(long)]
+    port: u16,
 }
 
 #[derive(Args)]
@@ -325,6 +358,10 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
             run_daemon(&profile(config, &args.profile)?)?;
             std::process::exit(0);
         }
+        Command::Daemon(DaemonCommand::RunSellaiteChrome(args)) => {
+            run_sellaite_chrome(&profile(config, &args.profile)?, args.port)?;
+            std::process::exit(0);
+        }
         Command::Daemon(DaemonCommand::Status(args)) => done(
             "get-daemon-status",
             match args.profile.as_deref() {
@@ -366,6 +403,7 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
         Command::Profile(ProfileCommand::Status(args)) => {
             let profile = profile(config, &args.profile)?;
             let port = current_port(&profile).filter(|port| is_devtools_ready(*port));
+            let (display, desktop_id, wayland_display) = display_status(&profile, port.is_some());
             done(
                 "get-profile-status",
                 json!({
@@ -373,8 +411,17 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
                     "Status": if port.is_some() { "ready" } else { "stopped" },
                     "Port": port,
                     "UserDataDir": profile.user_data_dir,
-                    "WaylandDisplay": profile.wayland_display
+                    "Display": display,
+                    "SellaiteDesktopId": desktop_id,
+                    "WaylandDisplay": wayland_display
                 }),
+            )
+        }
+        Command::Profile(ProfileCommand::Start(args)) => {
+            let profile = profile(config, &args.profile)?;
+            done(
+                "start-profile",
+                start_profile(&profile, args.display, args.force)?,
             )
         }
         Command::Profile(ProfileCommand::Stop(args)) => {
@@ -385,7 +432,7 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
                     profile.name, profile.name
                 )));
             }
-            let stopped = stop_profile(&profile)?;
+            let stopped = stop_profile_and_wait(&profile, SWITCH_STOP_TIMEOUT)?;
             done(
                 "stop-profile",
                 json!({"Profile": profile.name, "Stopped": stopped}),
@@ -420,6 +467,13 @@ fn ready_chrome_port(profile: &Profile) -> Result<u16> {
     if let Some(port) = wait_ready_port(profile, std::time::Duration::from_secs(2)) {
         return Ok(port);
     }
+    // A running daemon whose Chrome is gone (e.g. the user closed a host-display window) starts
+    // it again on request.
+    if is_daemon_ready(profile)? && control_line(profile, "ensure_chrome").is_ok() {
+        if let Some(port) = wait_ready_port(profile, std::time::Duration::from_secs(5)) {
+            return Ok(port);
+        }
+    }
     ensure_daemon(profile)?;
     if let Some(port) = wait_ready_port(profile, std::time::Duration::from_secs(20)) {
         return Ok(port);
@@ -446,6 +500,77 @@ fn ready_chrome_port(profile: &Profile) -> Result<u16> {
             profile.name
         ))
     })
+}
+
+const SWITCH_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `profile start-profile`: starts Chrome on the requested display, reuses a Chrome already on
+/// it, or restarts a Chrome on another display. A running daemon is restarted around a restart
+/// of Chrome so it never races its own self-heal.
+fn start_profile(profile: &Profile, requested: Option<DisplayMode>, force: bool) -> Result<Value> {
+    let mode = match requested {
+        Some(mode) => mode,
+        None => default_display_mode().map_err(crate::error::parameter)?,
+    };
+    let running = reusable_chrome_port(profile)?;
+    let daemon_running = is_daemon_ready(profile)?;
+    let mut switched_from = None;
+    if running.is_some() {
+        let current = running_display(profile).map(|(kind, _)| kind);
+        let wanted = mode.wanted_kind();
+        if wanted.is_none() || wanted == current {
+            return start_profile_value(profile, false, true, None, false);
+        }
+        let current_name = current.map(DisplayKind::as_str).unwrap_or("unknown");
+        let wanted_name = wanted.map(DisplayKind::as_str).unwrap_or("auto");
+        if daemon_running {
+            if let DaemonStop::Refused(message) = stop_daemon(profile, force)? {
+                return Err(target(format!(
+                    "Chrome of profile {} runs on the {current_name} display; switching it to {wanted_name} restarts Chrome and drops the daemon sessions: {message}",
+                    profile.name
+                )));
+            }
+        }
+        // Resolve before stopping Chrome, so a missing sellaite leaves the running Chrome alone.
+        resolve_launch_target(profile, mode)?;
+        stop_profile_and_wait(profile, SWITCH_STOP_TIMEOUT)?;
+        switched_from = Some(current_name);
+    } else if daemon_running {
+        // Its Chrome is gone, so its sessions are gone too.
+        stop_daemon(profile, true)?;
+    }
+    {
+        let _lock = acquire_profile_lock(profile)?;
+        ensure_chrome_with_display(profile, mode)?;
+    }
+    if daemon_running {
+        start_daemon(profile)?;
+    }
+    start_profile_value(profile, true, false, switched_from, daemon_running)
+}
+
+fn start_profile_value(
+    profile: &Profile,
+    started: bool,
+    reused: bool,
+    switched_from: Option<&str>,
+    daemon_restarted: bool,
+) -> Result<Value> {
+    let port = current_port(profile).filter(|port| is_devtools_ready(*port));
+    let (display, desktop_id, wayland_display) = display_status(profile, port.is_some());
+    Ok(json!({
+        "Profile": profile.name,
+        "Status": if port.is_some() { "ready" } else { "stopped" },
+        "Port": port,
+        "Display": display,
+        "Started": started,
+        "Reused": reused,
+        "Switched": switched_from.is_some(),
+        "SwitchedFrom": switched_from,
+        "DaemonRestarted": daemon_restarted,
+        "SellaiteDesktopId": desktop_id,
+        "WaylandDisplay": wayland_display
+    }))
 }
 
 fn profile(config: &Config, name: &str) -> Result<Profile> {

@@ -3,6 +3,7 @@ mod cdp;
 mod cli;
 mod config;
 mod daemon;
+mod display;
 mod error;
 mod frame;
 mod grammar;
