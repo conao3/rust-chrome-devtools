@@ -16,7 +16,7 @@ The launch target comes from `decide_launch_target` (`src/display.rs`). It depen
 | `auto` | no | yes (Linux) | on-demand sellaite |
 | `auto` | no | no, or macOS | host display |
 
-The mode is `--display` of `profile start-profile`, else `CHROME_DEVTOOLS_DISPLAY`, else `auto`. `--display` is not passed to the daemon, so a daemon that relaunches Chrome after a host window was closed uses the default mode. sellaite is `CHROME_DEVTOOLS_SELLAITE_COMMAND` (empty disables it; a value that is not found is an error), else `sellaite` in `PATH` on Linux.
+The mode is `--display` of `profile start-profile`, else `CHROME_DEVTOOLS_DISPLAY` for a profile without `wayland_display`, else `auto` (`default_display_mode_for`). `--display` is not passed to the daemon, so a daemon that relaunches Chrome after a host window was closed uses the default mode. sellaite is `CHROME_DEVTOOLS_SELLAITE_COMMAND` (empty disables it; a value that is not found is an error), else `sellaite` in `PATH` on Linux.
 
 ## On-demand sellaite
 
@@ -33,6 +33,10 @@ The mode is `--display` of `profile start-profile`, else `CHROME_DEVTOOLS_DISPLA
 The supervisor's command line holds neither `--user-data-dir` nor `--remote-debugging-port`. So `profile stop-profile` (`pkill -f --user-data-dir=...`) and the running-Chrome scan hit Chrome only, and teardown follows from Chrome's exit. The supervisor is in the Chrome scope, so stopping or upgrading the daemon leaves it, the desktop and Chrome running.
 
 `launch_chrome` polls the DevTools port and the spawned child together. If the supervisor exits before the port answers, or a directly launched Chrome exits with a failure, the launch fails at once with the last lines of the Chrome log. A successful child is reaped by a background thread, so a long-running daemon keeps no zombie.
+
+## Finding the profile's Chrome
+
+The running-Chrome scan and `profile stop-profile` match `--user-data-dir=<dir>` as a whole argument (`cmdline_has_arg`, and an escaped `pkill -f` pattern ending in `( |$)`), so a profile never matches the Chrome of a profile whose directory merely starts with the same path (`conao3` and `conao3-screen`).
 
 ## Display detection
 

@@ -392,15 +392,25 @@ impl TestEnv {
     }
 
     fn close_session(&self, session: &str) {
-        let (ok, output) = self.run_cli(&[
-            "session",
-            "close-session",
-            "--profile",
-            "default",
-            "--session-id",
-            session,
-        ]);
-        assert!(ok, "session close-session failed: {output}");
+        // A client that just disconnected may still hold the session until the daemon notices.
+        let started = Instant::now();
+        loop {
+            let (ok, output) = self.run_cli(&[
+                "session",
+                "close-session",
+                "--profile",
+                "default",
+                "--session-id",
+                session,
+            ]);
+            if ok {
+                return;
+            }
+            if !output.contains("session in use") || started.elapsed() >= Duration::from_secs(5) {
+                panic!("session close-session failed: {output}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -3902,8 +3912,31 @@ fn failing_sellaite_desktop_fails_fast_without_the_host_display() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn failing_sellaite_desktop_fails_session_create_fast() {
+    let (mut env, launches, _root) = sellaite_env("sel-fail-daemon");
+    env.extra_env
+        .push(("FAKE_SELLAITE_FAIL".to_string(), "1".to_string()));
+
+    let started = Instant::now();
+    let (ok, output) = env.run_cli(&["session", "create-session", "--profile", "default"]);
+    assert!(!ok, "create-session should fail: {output}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(output.contains("the daemon exited"), "{output}");
+    assert!(output.contains("fake sway failed to start"), "{output}");
+    assert_eq!(launches.launches(), 0, "Chrome must not start");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn configured_wayland_display_wins_over_on_demand_sellaite() {
     let (mut env, launches, root) = sellaite_env("sel-configured");
+    // CHROME_DEVTOOLS_DISPLAY does not move a profile off its configured socket.
+    env.extra_env
+        .push(("CHROME_DEVTOOLS_DISPLAY".to_string(), "host".to_string()));
     let socket = env.home.join("wayland-static");
     fs::write(&socket, "").unwrap();
     fs::write(

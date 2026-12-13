@@ -1435,3 +1435,26 @@ fn display_mode_wanted_kind_accepts_any_display_in_auto() {
     );
     assert_eq!(DisplayMode::Host.wanted_kind(), Some(DisplayKind::Host));
 }
+
+#[test]
+fn cmdline_has_arg_matches_whole_arguments_only() {
+    let cmdline = "chrome --user-data-dir=/p/conao3-screen --remote-debugging-port=1 ";
+    assert!(!cmdline_has_arg(cmdline, "--user-data-dir=/p/conao3"));
+    assert!(cmdline_has_arg(cmdline, "--user-data-dir=/p/conao3-screen"));
+    assert!(cmdline_has_arg(
+        "chrome --user-data-dir=/p/conao3",
+        "--user-data-dir=/p/conao3"
+    ));
+    assert!(!cmdline_has_arg(
+        "chrome x--user-data-dir=/p/conao3",
+        "--user-data-dir=/p/conao3"
+    ));
+}
+
+#[test]
+fn user_data_dir_pkill_pattern_is_anchored_and_escaped() {
+    assert_eq!(
+        user_data_dir_pkill_pattern(Path::new("/home/u/.config/p/a+b")),
+        "--user-data-dir=/home/u/\\.config/p/a\\+b( |$)"
+    );
+}

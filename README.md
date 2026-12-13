@@ -84,7 +84,7 @@ The deprecated `port` key is ignored with a warning; any other key is rejected w
 
 Environment overrides:
 
-- `CHROME_DEVTOOLS_DISPLAY`: display mode used when a command has to launch Chrome: `auto` (default), `sellaite` or `host`. See Display.
+- `CHROME_DEVTOOLS_DISPLAY`: display mode used when a command has to launch Chrome for a profile without `wayland_display`: `auto` (default), `sellaite` or `host`. A profile with `wayland_display` keeps its socket; only `profile start-profile --display host` moves it to the host display. See Display.
 - `CHROME_DEVTOOLS_SELLAITE_COMMAND`: the `sellaite` binary (a path or a name looked up in `PATH`). An empty value turns on-demand sellaite off. Default: `sellaite` from `PATH` on Linux.
 - `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB`: Node heap limit for the daemon-owned `chrome-devtools-mcp` process. Default: `2048`.
 - `CHROME_DEVTOOLS_CONTROL_WARN_LATENCY_MS`: control command warn threshold. Default: `1000`.

@@ -137,7 +137,7 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
     }
 
     if reusable_chrome_port(profile)?.is_none() {
-        resolve_launch_target(profile, default_display_mode()?)?;
+        resolve_launch_target(profile, default_display_mode_for(profile)?)?;
     }
 
     let dir = daemon_dir()?;
@@ -157,7 +157,7 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         .try_clone()
         .map_err(|error| format!("failed to clone daemon log handle: {error}"))?;
 
-    let child = own_scope_command(&current_exe, &profile.name, "daemon")
+    let mut child = own_scope_command(&current_exe, &profile.name, "daemon")
         .arg("daemon")
         .arg("run-daemon")
         .arg("--profile")
@@ -169,16 +169,41 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         .spawn()
         .map_err(|error| format!("failed to start daemon: {error}"))?;
 
-    wait_for_daemon(profile, DAEMON_READY_TIMEOUT).map_err(|error| {
-        format!(
-            "failed to start daemon process {} for profile {}: {error}; log={}",
-            child.id(),
-            profile.name,
-            log_path.display()
-        )
-    })?;
+    let pid = child.id();
+    let started = Instant::now();
+    let failure = loop {
+        if is_daemon_ready(profile)? {
+            break None;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // The daemon failed before it listened, typically because Chrome could not start.
+            break Some(format!(
+                "the daemon exited with {status}; daemon log {}:\n{}",
+                log_path.display(),
+                log_tail(&log_path, 30)
+            ));
+        }
+        if started.elapsed() >= DAEMON_READY_TIMEOUT {
+            break Some(format!(
+                "daemon did not become ready within {} seconds; log={}",
+                DAEMON_READY_TIMEOUT.as_secs(),
+                log_path.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    // Reap the daemon when it exits, so a caller that lives on keeps no zombie.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    if let Some(error) = failure {
+        return Err(format!(
+            "failed to start daemon process {pid} for profile {}: {error}",
+            profile.name
+        ));
+    }
 
-    Ok(Some(child.id()))
+    Ok(Some(pid))
 }
 
 pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
@@ -469,20 +494,6 @@ pub(crate) fn parse_status_field<'a>(response: &'a str, prefix: &str) -> Option<
         .find_map(|part| part.strip_prefix(prefix))
 }
 
-pub(crate) fn wait_for_daemon(profile: &Profile, timeout: Duration) -> Result<(), String> {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if is_daemon_ready(profile)? {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    Err(format!(
-        "daemon did not become ready within {} seconds",
-        timeout.as_secs()
-    ))
-}
-
 pub(crate) fn is_daemon_ready(profile: &Profile) -> Result<bool, String> {
     let socket_path = daemon_socket_path(profile)?;
     if !socket_path.exists() {
@@ -733,10 +744,10 @@ pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, Str
     Ok(None)
 }
 
-/// Starts Chrome for the profile unless one already answers, in the display mode given by
-/// CHROME_DEVTOOLS_DISPLAY (auto by default).
+/// Starts Chrome for the profile unless one already answers, in the profile's default display
+/// mode (see default_display_mode_for).
 pub(crate) fn ensure_chrome(profile: &Profile) -> Result<(), String> {
-    ensure_chrome_with_display(profile, default_display_mode()?)
+    ensure_chrome_with_display(profile, default_display_mode_for(profile)?)
 }
 
 pub(crate) fn ensure_chrome_with_display(
@@ -970,7 +981,7 @@ pub(crate) fn find_running_chrome_port(profile: &Profile) -> Option<u16> {
         if cmdline.contains("--type=") {
             continue;
         }
-        if !cmdline.contains(&needle) {
+        if !cmdline_has_arg(&cmdline, &needle) {
             continue;
         }
         if let Some(port) = extract_remote_debugging_port(&cmdline) {
@@ -1031,7 +1042,7 @@ pub(crate) fn extract_remote_debugging_port(cmdline: &str) -> Option<u16> {
 
 pub(crate) fn stop_profile(profile: &Profile) -> Result<bool, String> {
     let user_data_dir = expand_home(&profile.user_data_dir)?;
-    let pattern = format!("--user-data-dir={}", user_data_dir.display());
+    let pattern = user_data_dir_pkill_pattern(&user_data_dir);
 
     let status = Command::new("pkill")
         .arg("-f")
@@ -1067,4 +1078,26 @@ pub(crate) fn is_devtools_ready(port: u16) -> bool {
     };
 
     String::from_utf8_lossy(&response[..bytes]).contains("200 OK")
+}
+
+/// Whether cmdline (arguments joined by spaces) has arg as a whole argument, so
+/// `--user-data-dir=/p/conao3` does not match `--user-data-dir=/p/conao3-screen`.
+pub(crate) fn cmdline_has_arg(cmdline: &str, arg: &str) -> bool {
+    cmdline.match_indices(arg).any(|(start, _)| {
+        let before = cmdline[..start].chars().next_back();
+        let after = cmdline[start + arg.len()..].chars().next();
+        before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace)
+    })
+}
+
+/// A `pkill -f` pattern (an extended regex) matching exactly this --user-data-dir argument.
+pub(crate) fn user_data_dir_pkill_pattern(user_data_dir: &Path) -> String {
+    let mut escaped = String::new();
+    for character in user_data_dir.display().to_string().chars() {
+        if "\\.^$|?*+()[]{}".contains(character) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    format!("--user-data-dir={escaped}( |$)")
 }

@@ -87,6 +87,18 @@ pub(crate) fn default_display_mode() -> Result<DisplayMode, String> {
     }
 }
 
+/// The display mode used when nothing asks for one explicitly. CHROME_DEVTOOLS_DISPLAY applies
+/// only to profiles without wayland_display: a configured socket is never left for the host
+/// display unless `--display host` asks for it.
+pub(crate) fn default_display_mode_for(profile: &Profile) -> Result<DisplayMode, String> {
+    let mode = default_display_mode()?;
+    Ok(if profile.wayland_display.is_some() {
+        DisplayMode::Auto
+    } else {
+        mode
+    })
+}
+
 /// How ensure_chrome starts Chrome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LaunchTarget {
@@ -347,7 +359,7 @@ pub(crate) fn running_chrome_cmdline(profile: &Profile) -> Option<String> {
     let needle = format!("--user-data-dir={}", user_data_dir.display());
     list_browser_cmdlines()
         .into_iter()
-        .find(|cmdline| !cmdline.contains("--type=") && cmdline.contains(&needle))
+        .find(|cmdline| !cmdline.contains("--type=") && cmdline_has_arg(cmdline, &needle))
 }
 
 /// The display of the profile's running Chrome, with its on-demand desktop when it has one.
@@ -410,7 +422,7 @@ pub(crate) fn stop_profile_and_wait(profile: &Profile, timeout: Duration) -> Res
             let user_data_dir = expand_home(&profile.user_data_dir)?;
             let _ = Command::new("pkill")
                 .args(["-KILL", "-f", "--"])
-                .arg(format!("--user-data-dir={}", user_data_dir.display()))
+                .arg(user_data_dir_pkill_pattern(&user_data_dir))
                 .status();
             killed = true;
         }

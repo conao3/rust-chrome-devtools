@@ -510,7 +510,7 @@ const SWITCH_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 fn start_profile(profile: &Profile, requested: Option<DisplayMode>, force: bool) -> Result<Value> {
     let mode = match requested {
         Some(mode) => mode,
-        None => default_display_mode().map_err(crate::error::parameter)?,
+        None => default_display_mode_for(profile).map_err(crate::error::parameter)?,
     };
     let running = reusable_chrome_port(profile)?;
     let daemon_running = is_daemon_ready(profile)?;
@@ -523,6 +523,8 @@ fn start_profile(profile: &Profile, requested: Option<DisplayMode>, force: bool)
         }
         let current_name = current.map(DisplayKind::as_str).unwrap_or("unknown");
         let wanted_name = wanted.map(DisplayKind::as_str).unwrap_or("auto");
+        // Resolve first, so a missing sellaite leaves the daemon and the running Chrome alone.
+        resolve_launch_target(profile, mode)?;
         if daemon_running {
             if let DaemonStop::Refused(message) = stop_daemon(profile, force)? {
                 return Err(target(format!(
@@ -531,11 +533,10 @@ fn start_profile(profile: &Profile, requested: Option<DisplayMode>, force: bool)
                 )));
             }
         }
-        // Resolve before stopping Chrome, so a missing sellaite leaves the running Chrome alone.
-        resolve_launch_target(profile, mode)?;
         stop_profile_and_wait(profile, SWITCH_STOP_TIMEOUT)?;
         switched_from = Some(current_name);
     } else if daemon_running {
+        resolve_launch_target(profile, mode)?;
         // Its Chrome is gone, so its sessions are gone too.
         stop_daemon(profile, true)?;
     }
