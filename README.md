@@ -144,16 +144,16 @@ chrome-devtools mcp list-direct-tools --profile default
 chrome-devtools mcp forward-direct-requests --profile default
 chrome-devtools daemon start-daemon --profile default
 chrome-devtools daemon get-daemon-status [--profile default]
-chrome-devtools daemon stop-daemon --profile default
+chrome-devtools daemon stop-daemon --profile default [--force]
 chrome-devtools profile list-profiles
 chrome-devtools profile get-profile-status --profile default
 chrome-devtools profile new-tab --profile default [--url <url>]
-chrome-devtools profile stop-profile --profile default
+chrome-devtools profile stop-profile --profile default [--force]
 ```
 
 Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax or parameter error (including an invalid step), `254` an error on the target side (unknown profile, unknown or busy session, a refused stop, an MCP error that stopped a batch), `255` any other failure.
 
-`session create-session` starts the profile daemon when needed and mints a new in-memory session id. The session expires after 2 hours of inactivity or when the daemon stops. Output looks like `{"SessionId": "sess-xxxxxxxxxxxxxxxx", "Created": <ts>, "LastUsed": <ts>, "Owned": false, ...}`; take the id with `jq -r .SessionId`.
+`session create-session` starts the profile daemon when needed and mints a new in-memory session id. The session expires after 2 hours of inactivity (at least 24 hours when it owns no tab; the daemon reads `CHROME_DEVTOOLS_SESSION_IDLE_TTL_SECS`) or when the daemon stops. Output looks like `{"SessionId": "sess-xxxxxxxxxxxxxxxx", "Created": <ts>, "LastUsed": <ts>, "Owned": false, ...}`; take the id with `jq -r .SessionId`.
 
 `session list-sessions` prints `{"Sessions": [...]}` with one object per active session (`Profile`, `SessionId`, `Owned`, `OwnerPid`, `Page`, `PageUrl`, `TargetId`, ...). Without `--profile` it lists the sessions of every profile in the config file. `session close-session` drops the named session when it is idle and answers right away; the daemon then closes its daemon-created page when Chrome has another tab, after the MCP requests already queued, so a request sent after the answer sees the page closed.
 
@@ -194,7 +194,7 @@ Use `--steps file:///dev/stdin` to read the steps from stdin (a heredoc, say), a
 
 Important: daemon-routed `take_snapshot` result `uid` values use the form `u:<session>:<epoch>:<raw-uid>`. Pass those tokens back to later `click`/`fill` calls in the same session. Tokens from another session or an older snapshot are rejected before the request reaches MCP.
 
-`daemon start-daemon` starts one background broker for the profile. Daemon metadata lives under `~/.cache/chrome-devtools/daemons`. `daemon stop-daemon` asks the broker to stop and cleans up its socket/pid files.
+`daemon start-daemon` starts one background broker for the profile. Daemon metadata lives under `~/.cache/chrome-devtools/daemons`. `daemon stop-daemon` asks the broker to stop and cleans up its socket/pid files. By default (`--no-force`), `daemon stop-daemon` is refused while sessions exist unless `--force` is passed (which destroys those sessions), and `profile stop-profile` is refused while the profile daemon runs unless `--force` is passed.
 
 `mcp forward-direct-requests` and `mcp list-direct-tools` bypass the daemon and run `chrome-devtools-mcp` directly (while the profile daemon runs it holds the profile lock, so `list-direct-tools` lists the tools through the daemon instead). Use them only for fallback/manual debugging; they cannot preserve snapshot state across independent process invocations.
 
