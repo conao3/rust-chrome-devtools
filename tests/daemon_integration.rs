@@ -3474,6 +3474,32 @@ fn respawn_closes_daemon_created_pages() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_started_daemon_runs_in_the_daemon_directory() {
+    let env = TestEnv::new("daemoncwd");
+    let caller_dir = env.home.join("caller");
+    fs::create_dir_all(&caller_dir).unwrap();
+    let output = env
+        .cli()
+        .args(["daemon", "start-daemon", "--profile", "default"])
+        .current_dir(&caller_dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "start-daemon failed: {text}");
+    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    let pid = value["Pid"].as_u64().expect("Pid");
+    let cwd = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    assert_eq!(
+        cwd,
+        env.home
+            .join(".cache/chrome-devtools/daemons")
+            .canonicalize()
+            .unwrap()
+    );
+}
+
+#[test]
 fn stop_refused_while_sessions_active() {
     let mut env = TestEnv::new("stopguard");
     env.start_daemon();

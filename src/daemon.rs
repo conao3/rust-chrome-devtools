@@ -680,7 +680,19 @@ fn has_systemd_user_manager() -> bool {
             .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
 }
 
+/// Builds the command for a daemon, Chrome or Chrome supervisor process. The process runs in the
+/// daemon directory, so it holds no caller directory open and writes any core dump there.
 pub(crate) fn own_scope_command(program: &Path, profile_name: &str, role: &str) -> Command {
+    let mut command = own_scope_command_in_caller_dir(program, profile_name, role);
+    if let Ok(dir) = daemon_dir() {
+        if fs::create_dir_all(&dir).is_ok() {
+            command.current_dir(dir);
+        }
+    }
+    command
+}
+
+fn own_scope_command_in_caller_dir(program: &Path, profile_name: &str, role: &str) -> Command {
     if !has_systemd_user_manager() {
         return Command::new(program);
     }
