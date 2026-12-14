@@ -546,7 +546,15 @@ impl SessionRegistry {
 fn session_in_use_message(session: &SessionState) -> String {
     let holder = session
         .owner_pid
-        .map(|pid| format!("pid {pid}"))
+        .map(|pid| {
+            if crate::lock::process_exists(pid) {
+                format!("pid {pid}")
+            } else {
+                // The client is gone, but the session stays bound until MCP answers the request
+                // it sent, so nothing else works on the tab meanwhile.
+                format!("pid {pid}, which has exited; its last MCP request is still running")
+            }
+        })
         .unwrap_or_else(|| "an unknown client".to_string());
     let held = session
         .owned_since
@@ -680,14 +688,78 @@ fn daemon_page_cleanups(sessions: &SharedSessions) -> Vec<PageCleanup> {
         .unwrap_or_default()
 }
 
-/// Tab creation, selection and closing compare the tab list before and after an MCP call, so only
-/// one of them runs at a time. Hold it only after the MCP connection was taken from the runtime.
-static TAB_CHANGES: Mutex<()> = Mutex::new(());
+/// Tab creation, selection, listing and closing compare the tab list before and after an MCP
+/// call, so they take turns, in the order they asked. A turn can be taken without waiting
+/// (`take_tab_turn`) and waited for later, which lets `close-session` keep its place ahead of the
+/// tab operations requested after it answers. Wait for a turn only after the MCP connection was
+/// taken from the runtime.
+struct TabTurns {
+    state: Mutex<(u64, u64)>,
+    changed: Condvar,
+}
 
-fn tab_changes() -> std::sync::MutexGuard<'static, ()> {
-    TAB_CHANGES
+static TAB_TURNS: TabTurns = TabTurns {
+    state: Mutex::new((0, 0)),
+    changed: Condvar::new(),
+};
+
+/// A place in the tab-operation order. Dropping it waits for its turn if it has not yet, then
+/// passes the turn on.
+struct TabTurn {
+    ticket: u64,
+    serving: bool,
+}
+
+fn take_tab_turn() -> TabTurn {
+    let mut state = TAB_TURNS
+        .state
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let ticket = state.0;
+    state.0 += 1;
+    TabTurn {
+        ticket,
+        serving: false,
+    }
+}
+
+impl TabTurn {
+    fn wait(mut self) -> Self {
+        self.wait_in_place();
+        self
+    }
+
+    fn wait_in_place(&mut self) {
+        let mut state = TAB_TURNS
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.1 != self.ticket {
+            state = TAB_TURNS
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        self.serving = true;
+    }
+}
+
+impl Drop for TabTurn {
+    fn drop(&mut self) {
+        if !self.serving {
+            self.wait_in_place();
+        }
+        let mut state = TAB_TURNS
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1 += 1;
+        TAB_TURNS.changed.notify_all();
+    }
+}
+
+fn tab_changes() -> TabTurn {
+    take_tab_turn().wait()
 }
 
 /// State the connection threads share: the MCP process, which a respawn replaces, and the counters
@@ -989,18 +1061,17 @@ impl RouterHandle {
         pages: Vec<PageCleanup>,
     ) -> Result<mpsc::Receiver<Result<(), String>>, DaemonError> {
         let (response_tx, response_rx) = mpsc::channel();
-        let (started_tx, started_rx) = mpsc::channel();
+        // The turn is taken now, so tab operations requested after this returns run after the
+        // cleanup and see the pages closed.
+        let turn = take_tab_turn();
         let shared = Arc::clone(&self.shared);
         shared.in_flight.fetch_add(1, Ordering::SeqCst);
         thread::Builder::new()
             .name("mcp-close-pages".to_string())
             .spawn(move || {
-                let result = shared.connection().and_then(|(mcp, _)| {
-                    let _tabs = tab_changes();
-                    let _ = started_tx.send(());
-                    close_daemon_pages(&mcp, pages)
-                });
-                drop(started_tx);
+                let connection = shared.connection();
+                let _turn = turn.wait();
+                let result = connection.and_then(|(mcp, _)| close_daemon_pages(&mcp, pages));
                 let _ = response_tx.send(result);
                 shared.in_flight.fetch_sub(1, Ordering::SeqCst);
             })
@@ -1008,9 +1079,6 @@ impl RouterHandle {
                 self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
                 DaemonError::Fatal(format!("failed to start MCP page cleanup thread: {error}"))
             })?;
-        // Return once the cleanup holds the tab lock, so tab operations requested after this
-        // returns see the pages closed.
-        let _ = started_rx.recv();
         Ok(response_rx)
     }
 
