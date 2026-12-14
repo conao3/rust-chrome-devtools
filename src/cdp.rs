@@ -1146,6 +1146,31 @@ fn list_page_targets(port: u16) -> Result<Vec<PageTarget>, String> {
         .collect())
 }
 
+/// Opens a tab in the background (it does not become the visible tab of its window) and returns
+/// its target id.
+pub(crate) fn create_background_target(port: u16, url: &str) -> Result<String, String> {
+    let version = parse_cdp_value(&http_get(port, "/json/version")?, "/json/version response")?;
+    let websocket = version
+        .get("webSocketDebuggerUrl")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "/json/version has no webSocketDebuggerUrl".to_string())?;
+    let path = websocket
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(_, path)| format!("/{path}"))
+        .ok_or_else(|| format!("unexpected browser WebSocket URL {websocket}"))?;
+    let mut client = CdpClient::connect(port, &path)?;
+    let response = client.call(serde_json::json!({
+        "method": "Target.createTarget",
+        "params": { "url": url, "background": true }
+    }))?;
+    response
+        .pointer("/result/targetId")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("unexpected Target.createTarget response: {response}"))
+}
+
 pub(crate) fn new_target(port: u16, url: &str) -> Result<(String, String, String), String> {
     let path = format!("/json/new?{}", encode_new_target_url(url));
     let response = http_put(port, &path)?;

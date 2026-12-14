@@ -60,13 +60,13 @@ snapshot_epoch=<u64>
 
 `page_id` is the MCP page id, which `McpContext.createPagesSnapshot()` re-issues from `#nextPageId++`, so it shifts when other tabs open or close. `target_id` is the CDP target id from `/json`, which stays the same for the life of the tab. Daemon-native tools resolve their connection through `target_id` and treat `page_url` as diagnostic state.
 
-The daemon learns the target id whenever a session gets a page. `ensure_session_page` and `new_page` diff the `/json` page target ids around the `new_page` call. When the diff does not name exactly one new tab, and for `select_page` and `session attach`, the daemon pins the MCP page to its target: if exactly one target carries the url MCP reports it is that one, otherwise the daemon places a one-time marker (`window.__cdt_pin`) on the MCP page through `evaluate_script` and reads which target carries it. Tabs that share a url and tabs whose url changed after the page was selected are therefore both told apart.
+The daemon learns the target id whenever a session gets a page. When chrome-devtools-mcp offers `page_id_for_target` (the Nix build adds it), `ensure_session_page` opens the tab itself with `Target.createTarget {background: true}`, so the target id is known from the start, and asks MCP for the page id of that target. The tool reads MCP's page registry outside every task queue, and the daemon waits for neither the tab turn nor a whole-browser call. A tab MCP has not registered within 5 seconds is closed, and the daemon falls back to `new_page`. Otherwise `ensure_session_page` and `new_page` diff the `/json` page target ids around the `new_page` call. When the diff does not name exactly one new tab, and for `select_page` and `session attach`, the daemon pins the MCP page to its target: if exactly one target carries the url MCP reports it is that one, otherwise the daemon places a one-time marker (`window.__cdt_pin`) on the MCP page through `evaluate_script` and reads which target carries it. Tabs that share a url and tabs whose url changed after the page was selected are therefore both told apart.
 
 `connect_page_client` connects only to the pinned target and never falls back to another one. A missing target returns `session page target <id> is gone; create a new session`. A page that cannot be pinned fails the native tool with `could not tell which tab is the session page`. Falling back to `targets.first()` sends input to whatever tab happens to be first, which on a shared profile is another agent's page.
 
 A session can get a page in 3 ways.
 
-1. Lazy allocation: the first page-scoped tool call opens `about:blank` as a background tab, records its page id, then applies the original tool call to that page.
+1. Lazy allocation: the session's first tool call opens `about:blank` as a background tab, records its page id, then applies the original tool call to that page.
 2. Explicit creation: a client `new_page` call opens a background tab with the requested URL and records the returned page id for that session.
 3. Explicit attachment: a daemon control command records an existing page id for the session.
 

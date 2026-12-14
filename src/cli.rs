@@ -21,7 +21,8 @@ daemon's environment) are hidden from tools/list, and a call of one fails with t
 (take_screenshot -> screenshot_quiet, wait_for -> wait_for_js). daemon get-daemon-status shows the list as
 DisabledTools. Page tools of different sessions run concurrently in chrome-devtools-mcp; whole-browser
 tools (new_page, list_pages, emulate, ...) wait for them. evaluate_script and navigate_page run in the daemon
-over CDP, outside chrome-devtools-mcp.
+over CDP, outside chrome-devtools-mcp, and a session's tab is opened over CDP without waiting when
+chrome-devtools-mcp is the Nix build (README \"Concurrency\").
 
 Examples:
   SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)

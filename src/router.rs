@@ -5,7 +5,9 @@ use crate::daemon::{
     record_daemon_respawn, terminate_child,
 };
 use crate::mcp::{self, McpConnection};
-use crate::tool_filter::{DisabledTools, called_tool, tool_names};
+use crate::tool_filter::{
+    DisabledTools, INTERNAL_TOOLS, called_tool, internal_call_error, tool_names,
+};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -1383,6 +1385,21 @@ fn ensure_session_page(
             return Ok(page_id);
         }
     }
+    // A tab opened over CDP names its own target id, so it needs no tab-list diff and no tab turn.
+    if let Some(port) = port {
+        if let Some((page_id, target_id)) = open_session_tab(mcp, port) {
+            {
+                let (lock, _) = &**sessions;
+                let mut registry = lock
+                    .lock()
+                    .map_err(|_| "session registry poisoned".to_string())?;
+                registry.set_page(session_id, page_id, true, Some("about:blank".to_string()))?;
+                registry.set_target_id(session_id, Some(target_id.clone()));
+            }
+            attach_dialog_watcher(sessions, session_id, port, &target_id);
+            return Ok(page_id);
+        }
+    }
     let _tabs = tab_changes();
     // Diff the CDP targets before and after new_page to pin down the target id of the assigned tab.
     // Several about:blank tabs can coexist, so matching by URL cannot identify it.
@@ -1417,6 +1434,103 @@ fn ensure_session_page(
         attach_dialog_watcher(sessions, session_id, port, target_id);
     }
     Ok(page_id)
+}
+
+/// Opens the session's tab over CDP and asks MCP (`page_id_for_target`) for its page id, so a new
+/// session does not wait behind whole-browser tools the way `new_page` does. Returns `None` when
+/// MCP lacks the tool (chrome-devtools-mcp from npm) or when the tab could not be opened or
+/// registered; the caller then opens the tab with `new_page`.
+fn open_session_tab(mcp: &McpConnection, port: u16) -> Option<(u64, String)> {
+    match mcp.has_tool(mcp::PAGE_ID_FOR_TARGET, mcp_probe_timeout()) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            eprintln!("native_tab_skipped reason=tools_list_failed error={error}");
+            return None;
+        }
+    }
+    let target_id = match cdp::create_background_target(port, "about:blank") {
+        Ok(target_id) => target_id,
+        Err(error) => {
+            eprintln!("native_tab_skipped reason=create_target_failed error={error}");
+            return None;
+        }
+    };
+    let deadline = Instant::now() + PAGE_REGISTRATION_TIMEOUT;
+    let outcome = loop {
+        match page_id_for_target(mcp, &target_id) {
+            Ok(page_id) => break Ok(page_id),
+            Err(PageLookup::NotYet(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25))
+            }
+            Err(PageLookup::NotYet(error) | PageLookup::Failed(error)) => break Err(error),
+        }
+    };
+    match outcome {
+        Ok(page_id) => Some((page_id, target_id)),
+        Err(error) => {
+            eprintln!(
+                "native_tab_skipped reason=page_lookup_failed target={target_id} error={error}"
+            );
+            if let Err(error) = cdp::close_target(port, &target_id) {
+                eprintln!("native_tab_close_failed target={target_id} error={error}");
+            }
+            None
+        }
+    }
+}
+
+/// How long a tab opened over CDP may take to show up in MCP's page registry.
+const PAGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum PageLookup {
+    /// MCP has not registered the tab yet.
+    NotYet(String),
+    Failed(String),
+}
+
+fn page_id_for_target(mcp: &McpConnection, target_id: &str) -> Result<u64, PageLookup> {
+    let response = mcp_call(
+        mcp,
+        serde_json::json!({
+            "method": "tools/call",
+            "params": {
+                "name": mcp::PAGE_ID_FOR_TARGET,
+                "arguments": { "targetId": target_id }
+            }
+        }),
+    )
+    .map_err(PageLookup::Failed)?;
+    let text = response
+        .pointer("/result/content")
+        .and_then(|content| content.as_array())
+        .map(|content| {
+            content
+                .iter()
+                .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let is_error = response
+        .pointer("/result/isError")
+        .and_then(|value| value.as_bool())
+        == Some(true);
+    if is_error || response.get("error").is_some() {
+        if text.contains("No page with target ID") {
+            return Err(PageLookup::NotYet(text));
+        }
+        return Err(PageLookup::Failed(format!("{response}")));
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("Page ID: "))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| {
+            PageLookup::Failed(format!(
+                "unexpected {} response: {response}",
+                mcp::PAGE_ID_FOR_TARGET
+            ))
+        })
 }
 
 fn added_target_id(port: u16, before: &[String]) -> Option<String> {
@@ -1869,20 +1983,21 @@ fn log_unmatched_disabled_tools(disabled: &DisabledTools, tools_list_line: &str)
 fn disabled_tool_response(profile: &Profile, line: &str) -> Option<Vec<String>> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let tool = called_tool(&value)?;
-    let disabled = DisabledTools::for_profile(profile);
-    if !disabled.is_disabled(tool) {
-        return None;
-    }
+    let message = if INTERNAL_TOOLS.contains(&tool) {
+        internal_call_error(tool)
+    } else {
+        let disabled = DisabledTools::for_profile(profile);
+        if !disabled.is_disabled(tool) {
+            return None;
+        }
+        disabled.call_error(tool, &profile.name)
+    };
     eprintln!("disabled_tool_call tool={tool}");
     // A call without an id is a notification: refuse it without an answer.
     let Some(id) = value.get("id").cloned() else {
         return Some(Vec::new());
     };
-    Some(native_tool_response(
-        id,
-        disabled.call_error(tool, &profile.name),
-        true,
-    ))
+    Some(native_tool_response(id, message, true))
 }
 
 fn native_tool_response(id: serde_json::Value, text: String, is_error: bool) -> Vec<String> {

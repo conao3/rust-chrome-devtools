@@ -1466,6 +1466,13 @@ fn disabled_tools_filter_tools_list_and_report_unmatched_patterns() {
 }
 
 #[test]
+fn internal_tools_are_hidden_even_with_an_empty_disabled_list() {
+    let disabled = DisabledTools::resolve(Some(""), None);
+    let line = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"page_id_for_target"},{"name":"click"}]}}"#;
+    assert_eq!(tool_names(&disabled.filter_tools_list(line)), vec!["click"]);
+}
+
+#[test]
 fn parse_config_reads_disabled_tools_and_rejects_invalid_entries() {
     let config =
         parse_config("[[profiles]]\nname = \"p\"\ndisabled_tools = \"take_screenshot, perf*\"\n")

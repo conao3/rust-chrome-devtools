@@ -19,6 +19,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -57,8 +58,12 @@ const PAGE_QUEUE_TOOLS: &[&str] = &[
     "wait_for",
 ];
 
+/// Tool the nix build of chrome-devtools-mcp adds: the page id MCP gave the tab with a CDP target
+/// id. It reads MCP's page registry outside every queue.
+pub(crate) const PAGE_ID_FOR_TARGET: &str = "page_id_for_target";
+
 /// Tools that run outside every queue (`concurrency: 'none'`).
-const UNQUEUED_TOOLS: &[&str] = &["get_devtools_comments"];
+const UNQUEUED_TOOLS: &[&str] = &["get_devtools_comments", PAGE_ID_FOR_TARGET];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Queue {
@@ -156,6 +161,7 @@ pub(crate) struct McpConnection {
     closed: AtomicBool,
     generation: u64,
     gate: Arc<Gate>,
+    tool_names: OnceLock<Vec<String>>,
 }
 
 impl McpConnection {
@@ -172,6 +178,7 @@ impl McpConnection {
             closed: AtomicBool::new(false),
             generation,
             gate: Arc::default(),
+            tool_names: OnceLock::new(),
         });
         let for_reader = Arc::clone(&connection);
         thread::spawn(move || for_reader.read_loop(reader));
@@ -184,6 +191,29 @@ impl McpConnection {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether this MCP process offers `tool`. The tool list is read once per process; a failed
+    /// read is retried on the next call.
+    pub(crate) fn has_tool(&self, tool: &str, timeout: Duration) -> Result<bool, String> {
+        if let Some(names) = self.tool_names.get() {
+            return Ok(names.iter().any(|name| name == tool));
+        }
+        let response = self.call(
+            serde_json::json!({"jsonrpc": "2.0", "method": "tools/list", "params": {}}),
+            timeout,
+        )?;
+        let tools = response
+            .pointer("/result/tools")
+            .and_then(|tools| tools.as_array())
+            .ok_or_else(|| format!("unexpected tools/list response: {response}"))?;
+        let names = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let names = self.tool_names.get_or_init(|| names);
+        Ok(names.iter().any(|name| name == tool))
     }
 
     fn read_loop(&self, mut reader: Box<dyn BufRead + Send>) {
@@ -428,6 +458,10 @@ mod tests {
         assert_eq!(call("new_page", serde_json::json!({})), Queue::Context);
         assert_eq!(
             call("get_devtools_comments", serde_json::json!({})),
+            Queue::None
+        );
+        assert_eq!(
+            call(PAGE_ID_FOR_TARGET, serde_json::json!({"targetId": "T"})),
             Queue::None
         );
     }

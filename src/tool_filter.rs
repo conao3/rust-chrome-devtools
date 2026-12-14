@@ -1,15 +1,23 @@
 //! Tools the daemon hides from its clients (`disabled_tools`).
 //!
 //! A disabled tool is removed from the daemon's `tools/list` answer, and a client `tools/call` of
-//! it is answered by the daemon with an error result that names the replacement. The check applies
-//! only to requests from clients; the daemon's own MCP calls (page allocation, the liveness probe)
-//! are not filtered.
+//! it is answered by the daemon with an error result that names the replacement. Internal tools
+//! (`INTERNAL_TOOLS`) are hidden and refused the same way. The check applies only to requests from
+//! clients; the daemon's own MCP calls (page allocation, the liveness probe) are not filtered.
 
 use crate::config::{CONFIG_RELATIVE_PATH, Profile};
 use std::env;
 
 /// Environment variable that replaces the profile's `disabled_tools` setting in the daemon.
 pub(crate) const DISABLED_TOOLS_ENV: &str = "CHROME_DEVTOOLS_DISABLED_TOOLS";
+
+/// Tools the daemon uses for itself and never offers to clients, whatever `disabled_tools` says.
+pub(crate) const INTERNAL_TOOLS: &[&str] = &[crate::mcp::PAGE_ID_FOR_TARGET];
+
+/// The error text for a client call of an internal tool.
+pub(crate) fn internal_call_error(tool: &str) -> String {
+    format!("tool {tool} is used by the daemon itself and is not offered to clients.")
+}
 
 /// Tools disabled when neither the environment nor the profile sets a list.
 pub(crate) const DEFAULT_DISABLED_TOOLS: &[&str] = &[
@@ -215,7 +223,7 @@ impl DisabledTools {
         tools.retain(|tool| {
             tool.get("name")
                 .and_then(|name| name.as_str())
-                .is_none_or(|name| !self.is_disabled(name))
+                .is_none_or(|name| !self.is_disabled(name) && !INTERNAL_TOOLS.contains(&name))
         });
         value.to_string()
     }

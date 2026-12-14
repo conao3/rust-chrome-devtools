@@ -497,7 +497,18 @@ fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
             let request = String::from_utf8_lossy(&buffer[..bytes]).to_string();
             let request_line = request.lines().next().unwrap_or("").to_string();
             let path = request_line.split_whitespace().nth(1).unwrap_or("");
-            if request.starts_with("GET /json ") {
+            if request.starts_with("GET /json/version ") {
+                let body = format!(
+                    r#"{{"Browser":"fake","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/fake"}}"#
+                );
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            } else if request.starts_with("GET /json ") {
                 let items = state_for_thread
                     .lock()
                     .unwrap()
@@ -717,6 +728,19 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
                 serde_json::json!({
                     "id": id,
                     "result": {"frameId": "fake-frame"}
+                })
+            }
+            "Target.createTarget" => {
+                let url = value["params"]["url"].as_str().unwrap_or("").to_string();
+                let mut state = state.lock().unwrap();
+                let new_id = format!("FAKENATIVE{}", state.targets.len() + 1);
+                state.targets.push(FakeTarget {
+                    id: new_id.clone(),
+                    url,
+                });
+                serde_json::json!({
+                    "id": id,
+                    "result": {"targetId": new_id}
                 })
             }
             "Page.captureScreenshot" => {
@@ -3173,6 +3197,103 @@ fn a_slow_tool_does_not_hold_up_other_sessions() {
         slow_elapsed >= Duration::from_secs(3),
         "slow: {slow_elapsed:?}"
     );
+}
+
+fn session_target_id(env: &TestEnv, session: &str) -> String {
+    let (ok, value, output) = env.run_json(&["session", "list-sessions", "--profile", "default"]);
+    assert!(ok, "session list-sessions failed: {output}");
+    value["Sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["SessionId"] == session)
+        .and_then(|entry| entry["TargetId"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn a_new_session_tab_does_not_wait_for_whole_browser_tools() {
+    let mut env = TestEnv::new("nativetab");
+    env.extra_env
+        .push(("FAKE_MCP_PAGE_LOOKUP".to_string(), "1".to_string()));
+    env.extra_env
+        .push(("FAKE_MCP_SLOW_TOOL".to_string(), "list_pages".to_string()));
+    env.extra_env
+        .push(("FAKE_MCP_SLOW_SECS".to_string(), "3".to_string()));
+    env.start_daemon();
+    let busy_session = env.create_session();
+    let new_session = env.create_session();
+    let mut busy_stream = env.connect();
+    bind_stream(&mut busy_stream, &busy_session);
+    let mut new_stream = env.connect();
+    bind_stream(&mut new_stream, &new_session);
+
+    // list_pages is a whole-browser tool and takes the tab turn, like new_page.
+    let started = Instant::now();
+    let busy =
+        thread::spawn(move || tool_call(&mut busy_stream, 1, "list_pages", serde_json::json!({})));
+    thread::sleep(Duration::from_millis(300));
+    let response = tool_call(
+        &mut new_stream,
+        2,
+        "dispatch_key",
+        serde_json::json!({"key": "Enter"}),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        content_text(&response).contains("dispatched key Enter"),
+        "response: {response}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the new session waited for list_pages: {elapsed:?}"
+    );
+    assert!(
+        session_target_id(&env, &new_session).starts_with("FAKENATIVE"),
+        "the session tab was not opened over CDP"
+    );
+    busy.join().unwrap();
+
+    let tools = json_roundtrip(
+        &mut env.connect(),
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+    );
+    assert!(
+        !tools.to_string().contains("page_id_for_target"),
+        "the internal tool is listed: {tools}"
+    );
+    let refused = tool_call(
+        &mut new_stream,
+        4,
+        "page_id_for_target",
+        serde_json::json!({"targetId": "FAKETARGET1"}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "refused: {refused}");
+    assert!(
+        content_text(&refused).contains("used by the daemon itself"),
+        "refused: {refused}"
+    );
+}
+
+#[test]
+fn a_session_tab_comes_from_new_page_without_the_lookup_tool() {
+    let mut env = TestEnv::new("newpagetab");
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let response = tool_call(
+        &mut stream,
+        1,
+        "dispatch_key",
+        serde_json::json!({"key": "Enter"}),
+    );
+    assert!(
+        content_text(&response).contains("dispatched key Enter"),
+        "response: {response}"
+    );
+    assert_eq!(session_target_id(&env, &session), "FAKETARGET2");
 }
 
 #[test]

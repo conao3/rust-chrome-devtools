@@ -125,6 +125,15 @@ pages_text() {
 }
 
 tools_list() {
+  if [ "${FAKE_MCP_PAGE_LOOKUP:-}" = "1" ]; then
+    printf '%s' '[{"name":"page_id_for_target","inputSchema":{"type":"object","properties":{"targetId":{"type":"string"}},"required":["targetId"]}},'
+    tools_list_base | sed 's/^\[//'
+  else
+    tools_list_base
+  fi
+}
+
+tools_list_base() {
   cat <<JSON
 [{"name":"click","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"},"uid":{"type":"string"},"includeSnapshot":{"type":"boolean"}},"required":["pageId","uid"]}},{"name":"close_page","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"}},"required":["pageId"]}},{"name":"drag","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"},"from_uid":{"type":"string"},"to_uid":{"type":"string"}},"required":["pageId","from_uid","to_uid"]}},{"name":"evaluate_script","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"},"function":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["pageId","function"]}},{"name":"fill_form","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"},"elements":{"type":"array","items":{"type":"object","properties":{"uid":{"type":"string"}}}}},"required":["pageId","elements"]}},{"name":"list_pages","inputSchema":{"type":"object","properties":{},"required":[]}}, {"name":"new_page","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"background":{"type":"boolean"}},"required":["url"]}},{"name":"select_page","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"}},"required":["pageId"]}},{"name":"take_snapshot","inputSchema":{"type":"object","properties":{"pageId":{"type":"number"}},"required":["pageId"]}}]
 JSON
@@ -166,6 +175,16 @@ while IFS= read -r line; do
         continue
       fi
       case "$name" in
+        page_id_for_target)
+          # Registers the tab the daemon opened over CDP, as chrome-devtools-mcp does on
+          # targetcreated, and answers its page id.
+          target=$(field_string "$line" targetId)
+          page_id="$next_page"
+          next_page=$((next_page + 1))
+          page_ids="$page_ids $page_id"
+          set_page_url "$page_id" "about:blank"
+          save_state
+          tool_response "$id" "Page ID: $page_id" "{}" ;;
         new_page)
           url=$(field_string "$line" url)
           [ -z "$url" ] && url="about:blank"
