@@ -4,6 +4,7 @@ use crate::daemon::{
     current_port, daemon_mcp_command, ensure_chrome, initialize_daemon_mcp, is_devtools_ready,
     record_daemon_respawn, terminate_child,
 };
+use crate::mcp::{self, McpConnection};
 use crate::tool_filter::{DisabledTools, called_tool, tool_names};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -15,12 +16,11 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Child;
-use std::process::ChildStdin;
-use std::process::ChildStdout;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -75,7 +75,7 @@ pub(crate) fn mcp_heavy_request_timeout() -> Duration {
 
 // Chrome's Accessibility.getFullAXTree is superlinear (~O(n^2)) in the number of DOM nodes and
 // takes minutes on huge pages. Giving up on a timeout does not make MCP abort the work (it keeps
-// holding the single tool mutex too), so waiting on a long deadline costs less for these tools.
+// holding its place in MCP's queues too), so waiting on a long deadline costs less for these tools.
 pub(crate) fn is_heavy_mcp_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -614,37 +614,13 @@ pub(crate) enum DaemonError {
 
 pub(crate) type SharedSessions = Arc<(Mutex<SessionRegistry>, Condvar)>;
 
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-
-unsafe extern "C" {
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-}
-
 pub(crate) struct McpRuntime {
     child: Child,
-    stdin: ChildStdin,
-    reader: BufReader<ChildStdout>,
+    connection: Arc<McpConnection>,
     port: u16,
 }
 
-pub(crate) fn set_nonblocking(fd: i32) -> Result<(), String> {
-    let flags = unsafe { fcntl(fd, F_GETFL) };
-    if flags < 0 {
-        return Err("failed to read pipe flags".to_string());
-    }
-    let result = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) };
-    if result < 0 {
-        return Err("failed to set pipe nonblocking".to_string());
-    }
-    Ok(())
-}
-
-pub(crate) fn start_mcp_runtime(profile: &Profile) -> Result<McpRuntime, String> {
+pub(crate) fn start_mcp_runtime(profile: &Profile, generation: u64) -> Result<McpRuntime, String> {
     ensure_chrome(profile)?;
     let port = current_port(profile)
         .ok_or_else(|| "runtime port is missing after ensure_chrome".to_string())?;
@@ -670,11 +646,9 @@ pub(crate) fn start_mcp_runtime(profile: &Profile) -> Result<McpRuntime, String>
         .ok_or_else(|| "failed to open chrome-devtools-mcp stdout".to_string())?;
     let mut reader = BufReader::new(stdout);
     initialize_daemon_mcp(&mut stdin, &mut reader)?;
-    set_nonblocking(reader.get_ref().as_raw_fd())?;
     Ok(McpRuntime {
         child,
-        stdin,
-        reader,
+        connection: McpConnection::start(Box::new(stdin), Box::new(reader), generation),
         port,
     })
 }
@@ -706,91 +680,130 @@ fn daemon_page_cleanups(sessions: &SharedSessions) -> Vec<PageCleanup> {
         .unwrap_or_default()
 }
 
-fn respawn_runtime(
-    profile: &Profile,
-    runtime: &mut McpRuntime,
-    sessions: &SharedSessions,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-    reason: &str,
-) -> Result<(), String> {
-    let pages = daemon_page_cleanups(sessions);
-    terminate_child(&mut runtime.child);
-    ensure_chrome(profile)?;
-    let next = start_mcp_runtime(profile)?;
-    *runtime = next;
-    if let Err(error) = close_respawned_daemon_pages(
-        &mut runtime.stdin,
-        &mut runtime.reader,
-        next_id,
-        abandoned_ids,
-        pages,
-    ) {
-        eprintln!("warning: failed to clean daemon-created pages after MCP respawn: {error}");
-    }
-    clear_sessions(sessions, reason);
-    record_daemon_respawn(profile, reason);
-    Ok(())
+/// Tab creation, selection and closing compare the tab list before and after an MCP call, so only
+/// one of them runs at a time. Hold it only after the MCP connection was taken from the runtime.
+static TAB_CHANGES: Mutex<()> = Mutex::new(());
+
+fn tab_changes() -> std::sync::MutexGuard<'static, ()> {
+    TAB_CHANGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn ensure_runtime_ready(
-    profile: &Profile,
-    runtime: &mut McpRuntime,
-    sessions: &SharedSessions,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-) -> Result<(), String> {
-    if runtime
-        .child
-        .try_wait()
-        .map_err(|error| format!("failed to poll chrome-devtools-mcp: {error}"))?
-        .is_some()
-    {
-        return respawn_runtime(
-            profile,
-            runtime,
-            sessions,
-            next_id,
-            abandoned_ids,
-            "mcp exited",
-        );
+/// State the connection threads share: the MCP process, which a respawn replaces, and the counters
+/// that `status` reports.
+pub(crate) struct RouterShared {
+    profile: Profile,
+    sessions: SharedSessions,
+    runtime: Mutex<McpRuntime>,
+    in_flight: AtomicUsize,
+    diagnostics: Mutex<Diagnostics>,
+    upload_file_cdp_fallback: bool,
+}
+
+impl RouterShared {
+    /// Returns the live MCP connection and Chrome port, restarting Chrome and MCP first when
+    /// either is gone.
+    fn connection(&self) -> Result<(Arc<McpConnection>, u16), String> {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| "MCP runtime lock poisoned".to_string())?;
+        let exited = runtime
+            .child
+            .try_wait()
+            .map_err(|error| format!("failed to poll chrome-devtools-mcp: {error}"))?
+            .is_some()
+            || runtime.connection.is_closed();
+        if exited {
+            self.respawn(&mut runtime, "mcp exited")?;
+        } else if !is_devtools_ready(runtime.port) {
+            self.respawn(&mut runtime, "devtools unreachable")?;
+        }
+        Ok((Arc::clone(&runtime.connection), runtime.port))
     }
-    if !is_devtools_ready(runtime.port) {
-        return respawn_runtime(
-            profile,
-            runtime,
-            sessions,
-            next_id,
-            abandoned_ids,
-            "devtools unreachable",
-        );
+
+    /// Restarts MCP unless another thread already replaced the connection of `generation`.
+    fn respawn_generation(&self, generation: u64, reason: &str) {
+        let Ok(mut runtime) = self.runtime.lock() else {
+            return;
+        };
+        if runtime.connection.generation() != generation {
+            return;
+        }
+        if let Err(error) = self.respawn(&mut runtime, reason) {
+            eprintln!("warning: failed to respawn MCP ({reason}): {error}");
+        }
     }
-    Ok(())
+
+    fn respawn(&self, runtime: &mut McpRuntime, reason: &str) -> Result<(), String> {
+        let pages = daemon_page_cleanups(&self.sessions);
+        let generation = runtime.connection.generation() + 1;
+        terminate_child(&mut runtime.child);
+        ensure_chrome(&self.profile)?;
+        *runtime = start_mcp_runtime(&self.profile, generation)?;
+        if let Err(error) = close_respawned_daemon_pages(&runtime.connection, pages) {
+            eprintln!("warning: failed to clean daemon-created pages after MCP respawn: {error}");
+        }
+        clear_sessions(&self.sessions, reason);
+        record_daemon_respawn(&self.profile, reason);
+        Ok(())
+    }
+
+    /// `client_gone` turns true when the client disconnects while the request runs.
+    fn forward(
+        &self,
+        session_id: Option<&str>,
+        line: &str,
+        client_gone: &AtomicBool,
+    ) -> Vec<String> {
+        let (mcp, _) = match self.connection() {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("warning: failed to self-heal MCP runtime: {error}");
+                return error_response_for_line(line, &error);
+            }
+        };
+        match route_request(
+            &mcp,
+            &self.profile,
+            &self.sessions,
+            session_id,
+            line,
+            self.upload_file_cdp_fallback,
+        ) {
+            Ok(lines) => lines,
+            Err(message) if message == mcp::TIMEOUT_MESSAGE => {
+                // A request that outlived its timeout may be a slow tool or a hung MCP. A quick
+                // tools/list tells them apart; only a hung MCP is restarted. A request whose client
+                // is gone is not worth a restart.
+                if client_gone.load(Ordering::SeqCst) {
+                    eprintln!("warning: skipped MCP timeout probe because client disconnected");
+                } else if let Err(error) = mcp.call(
+                    serde_json::json!({ "method": "tools/list", "params": {} }),
+                    mcp_probe_timeout(),
+                ) {
+                    eprintln!("warning: MCP probe failed after request timeout: {error}");
+                    self.respawn_generation(
+                        mcp.generation(),
+                        "mcp probe failed after request timeout",
+                    );
+                }
+                error_response_for_line(
+                    line,
+                    &format!(
+                        "{message}; the tool may still have completed in the background (e.g. screenshot files may still be written) — its late result is discarded"
+                    ),
+                )
+            }
+            Err(message) => error_response_for_line(line, &message),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct RouterHandle {
-    sender: mpsc::Sender<RouterRequest>,
-    queued: Arc<AtomicUsize>,
-    diagnostics: Arc<Mutex<Diagnostics>>,
-}
-
-pub(crate) enum RouterRequest {
-    Forward {
-        line: String,
-        session_id: Option<String>,
-        enqueued_at: Instant,
-        queued_at_enqueue: usize,
-        response: mpsc::Sender<Result<Vec<String>, String>>,
-    },
-    ClosePages {
-        pages: Vec<PageCleanup>,
-        response: mpsc::Sender<Result<(), String>>,
-    },
-    /// Only runs the self-heal every request runs first, and answers with the Chrome port.
-    EnsureReady {
-        response: mpsc::Sender<Result<u16, String>>,
-    },
+    shared: Arc<RouterShared>,
 }
 
 #[derive(Default)]
@@ -870,13 +883,11 @@ impl Diagnostics {
 }
 
 fn record_forward_diagnostic(
-    diagnostics: &Arc<Mutex<Diagnostics>>,
+    diagnostics: &Mutex<Diagnostics>,
     session_id: Option<&str>,
     line: &str,
-    queue_wait: Duration,
     total: Duration,
-    queued_at_enqueue: usize,
-    queued_after_done: usize,
+    in_flight_at_start: usize,
 ) {
     let max_ms = diagnostics
         .lock()
@@ -885,11 +896,10 @@ fn record_forward_diagnostic(
     if total >= forward_warn_latency() {
         let (method, tool) = request_label(line);
         eprintln!(
-            "warning: slow forward method={} tool={} session={} queue_wait_ms={} total_ms={} queued_at_enqueue={queued_at_enqueue} queued_after_done={queued_after_done} max_forward_latency_ms={max_ms}",
+            "warning: slow forward method={} tool={} session={} total_ms={} in_flight_at_start={in_flight_at_start} max_forward_latency_ms={max_ms}",
             log_escape(&method),
             log_escape(&tool),
             session_id.unwrap_or(""),
-            queue_wait.as_millis(),
             total.as_millis()
         );
     }
@@ -914,149 +924,56 @@ fn request_label(line: &str) -> (String, String) {
 }
 
 impl RouterHandle {
-    pub(crate) fn start(
-        profile: Profile,
-        mut runtime: McpRuntime,
-        sessions: SharedSessions,
-    ) -> Self {
-        let (sender, receiver) = mpsc::channel::<RouterRequest>();
-        let queued = Arc::new(AtomicUsize::new(0));
-        let queued_for_router = Arc::clone(&queued);
-        let diagnostics = Arc::new(Mutex::new(Diagnostics::default()));
-        let diagnostics_for_router = Arc::clone(&diagnostics);
-        let upload_file_cdp_fallback = upload_file_cdp_fallback_enabled();
-        thread::spawn(move || {
-            let mut next_id: u64 = 10_000;
-            let mut abandoned_ids = HashMap::new();
-            for request in receiver {
-                queued_for_router.fetch_sub(1, Ordering::SeqCst);
-                let ready = ensure_runtime_ready(
-                    &profile,
-                    &mut runtime,
-                    &sessions,
-                    &mut next_id,
-                    &mut abandoned_ids,
-                );
-                if let Err(error) = &ready {
-                    eprintln!("warning: failed to self-heal MCP runtime: {error}");
-                }
-                match request {
-                    RouterRequest::EnsureReady { response } => {
-                        let _ = response.send(ready.map(|()| runtime.port));
-                    }
-                    RouterRequest::Forward {
-                        line,
-                        session_id,
-                        enqueued_at,
-                        queued_at_enqueue,
-                        response,
-                    } => {
-                        let started_at = Instant::now();
-                        let result = route_request(
-                            &mut runtime.stdin,
-                            &mut runtime.reader,
-                            &profile,
-                            &sessions,
-                            session_id.as_deref(),
-                            &line,
-                            &mut next_id,
-                            &mut abandoned_ids,
-                            upload_file_cdp_fallback,
-                        );
-                        match result {
-                            Ok(lines) => {
-                                let _ = response.send(Ok(lines));
-                            }
-                            Err(message) if message.contains("MCP request timed out") => {
-                                let client_message = format!(
-                                    "{message}; the tool may still have completed in the background (e.g. screenshot files may still be written) — its late result is discarded"
-                                );
-                                if response
-                                    .send(Ok(error_response_for_line(&line, &client_message)))
-                                    .is_ok()
-                                {
-                                    if let Err(error) = probe_mcp_runtime(
-                                        &mut runtime.stdin,
-                                        &mut runtime.reader,
-                                        &mut next_id,
-                                        &mut abandoned_ids,
-                                    ) {
-                                        eprintln!(
-                                            "warning: MCP probe failed after request timeout: {error}"
-                                        );
-                                        let _ = respawn_runtime(
-                                            &profile,
-                                            &mut runtime,
-                                            &sessions,
-                                            &mut next_id,
-                                            &mut abandoned_ids,
-                                            "mcp probe failed after request timeout",
-                                        );
-                                        abandoned_ids.clear();
-                                    }
-                                } else {
-                                    eprintln!(
-                                        "warning: skipped MCP timeout probe because client disconnected"
-                                    );
-                                }
-                            }
-                            Err(message) => {
-                                let _ = response.send(Ok(error_response_for_line(&line, &message)));
-                            }
-                        }
-                        let total = enqueued_at.elapsed();
-                        let queue_wait = started_at.duration_since(enqueued_at);
-                        record_forward_diagnostic(
-                            &diagnostics_for_router,
-                            session_id.as_deref(),
-                            &line,
-                            queue_wait,
-                            total,
-                            queued_at_enqueue,
-                            queued_for_router.load(Ordering::SeqCst),
-                        );
-                    }
-                    RouterRequest::ClosePages { pages, response } => {
-                        let result = close_daemon_pages(
-                            &mut runtime.stdin,
-                            &mut runtime.reader,
-                            &mut next_id,
-                            &mut abandoned_ids,
-                            pages,
-                        );
-                        let _ = response.send(result);
-                    }
-                }
-            }
-        });
+    pub(crate) fn start(profile: Profile, runtime: McpRuntime, sessions: SharedSessions) -> Self {
         Self {
-            sender,
-            queued,
-            diagnostics,
+            shared: Arc::new(RouterShared {
+                profile,
+                sessions,
+                runtime: Mutex::new(runtime),
+                in_flight: AtomicUsize::new(0),
+                diagnostics: Mutex::new(Diagnostics::default()),
+                upload_file_cdp_fallback: upload_file_cdp_fallback_enabled(),
+            }),
         }
     }
 
+    /// Runs the request on its own thread and returns where its response arrives, so the caller
+    /// can watch its client while MCP works.
     pub(crate) fn enqueue_forward(
         &self,
         session_id: Option<&str>,
         line: &str,
-    ) -> Result<mpsc::Receiver<Result<Vec<String>, String>>, DaemonError> {
+    ) -> Result<ForwardResponse, DaemonError> {
         let (response_tx, response_rx) = mpsc::channel();
-        let enqueued_at = Instant::now();
-        let queued_at_enqueue = self.queued.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Err(error) = self.sender.send(RouterRequest::Forward {
-            line: line.to_string(),
-            session_id: session_id.map(|id| id.to_string()),
-            enqueued_at,
-            queued_at_enqueue,
-            response: response_tx,
-        }) {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
-            return Err(DaemonError::Fatal(format!(
-                "failed to queue MCP request: {error}"
-            )));
-        }
-        Ok(response_rx)
+        let client_gone = Arc::new(AtomicBool::new(false));
+        let client_gone_for_thread = Arc::clone(&client_gone);
+        let shared = Arc::clone(&self.shared);
+        let session_id = session_id.map(|id| id.to_string());
+        let line = line.to_string();
+        let started_at = Instant::now();
+        let in_flight_at_start = shared.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::Builder::new()
+            .name("mcp-forward".to_string())
+            .spawn(move || {
+                let lines = shared.forward(session_id.as_deref(), &line, &client_gone_for_thread);
+                let _ = response_tx.send(Ok(lines));
+                shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                record_forward_diagnostic(
+                    &shared.diagnostics,
+                    session_id.as_deref(),
+                    &line,
+                    started_at.elapsed(),
+                    in_flight_at_start,
+                );
+            })
+            .map_err(|error| {
+                self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                DaemonError::Fatal(format!("failed to start MCP request thread: {error}"))
+            })?;
+        Ok(ForwardResponse {
+            lines: response_rx,
+            client_gone,
+        })
     }
 
     pub(crate) fn close_pages(&self, pages: Vec<PageCleanup>) -> Result<(), DaemonError> {
@@ -1072,40 +989,43 @@ impl RouterHandle {
         pages: Vec<PageCleanup>,
     ) -> Result<mpsc::Receiver<Result<(), String>>, DaemonError> {
         let (response_tx, response_rx) = mpsc::channel();
-        self.queued.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = self.sender.send(RouterRequest::ClosePages {
-            pages,
-            response: response_tx,
-        }) {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
-            return Err(DaemonError::Fatal(format!(
-                "failed to queue MCP page cleanup: {error}"
-            )));
-        }
+        let (started_tx, started_rx) = mpsc::channel();
+        let shared = Arc::clone(&self.shared);
+        shared.in_flight.fetch_add(1, Ordering::SeqCst);
+        thread::Builder::new()
+            .name("mcp-close-pages".to_string())
+            .spawn(move || {
+                let result = shared.connection().and_then(|(mcp, _)| {
+                    let _tabs = tab_changes();
+                    let _ = started_tx.send(());
+                    close_daemon_pages(&mcp, pages)
+                });
+                drop(started_tx);
+                let _ = response_tx.send(result);
+                shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+            })
+            .map_err(|error| {
+                self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                DaemonError::Fatal(format!("failed to start MCP page cleanup thread: {error}"))
+            })?;
+        // Return once the cleanup holds the tab lock, so tab operations requested after this
+        // returns see the pages closed.
+        let _ = started_rx.recv();
         Ok(response_rx)
     }
 
-    /// Makes the router restart Chrome and the MCP process when Chrome is gone, and waits for it.
+    /// Restarts Chrome and the MCP process when Chrome is gone, and answers the Chrome port.
     pub(crate) fn ensure_ready(&self) -> Result<u16, String> {
-        let (response_tx, response_rx) = mpsc::channel();
-        self.queued.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = self.sender.send(RouterRequest::EnsureReady {
-            response: response_tx,
-        }) {
-            self.queued.fetch_sub(1, Ordering::SeqCst);
-            return Err(format!("failed to queue the Chrome check: {error}"));
-        }
-        response_rx
-            .recv()
-            .map_err(|error| format!("router dropped the Chrome check: {error}"))?
+        self.shared.connection().map(|(_, port)| port)
     }
 
-    pub(crate) fn queued_requests(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
+    pub(crate) fn requests_in_flight(&self) -> usize {
+        self.shared.in_flight.load(Ordering::SeqCst)
     }
 
     pub(crate) fn record_control_latency(&self, name: &str, elapsed: Duration) {
         let max_ms = self
+            .shared
             .diagnostics
             .lock()
             .map(|mut diagnostics| diagnostics.record_control(elapsed, diagnostic_window()))
@@ -1120,7 +1040,8 @@ impl RouterHandle {
     }
 
     pub(crate) fn diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
-        self.diagnostics
+        self.shared
+            .diagnostics
             .lock()
             .map(|mut diagnostics| diagnostics.snapshot(diagnostic_window()))
             .unwrap_or(DiagnosticsSnapshot {
@@ -1131,15 +1052,15 @@ impl RouterHandle {
     }
 }
 
+/// Waits for a page cleanup. A failed cleanup (MCP or Chrome went away meanwhile) only leaves a tab
+/// open, so it is logged rather than stopping the daemon.
 fn wait_close_pages(response_rx: mpsc::Receiver<Result<(), String>>) -> Result<(), DaemonError> {
-    response_rx
-        .recv()
-        .map_err(|error| {
-            DaemonError::Fatal(format!(
-                "failed to receive MCP page cleanup response: {error}"
-            ))
-        })?
-        .map_err(DaemonError::Fatal)
+    match response_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: failed to close daemon-created pages: {error}"),
+        Err(error) => eprintln!("warning: page cleanup ended without an answer: {error}"),
+    }
+    Ok(())
 }
 
 pub(crate) const PAGE_SCOPED_TOOLS: &[&str] = &[
@@ -1147,15 +1068,21 @@ pub(crate) const PAGE_SCOPED_TOOLS: &[&str] = &[
     "drag",
     "emulate",
     "evaluate_script",
+    "execute_3p_developer_tool",
+    "execute_webmcp_tool",
     "fill",
     "fill_form",
     "get_console_message",
+    "get_css_styles",
     "get_network_request",
+    "get_tab_id",
     "handle_dialog",
     "hover",
     "lighthouse_audit",
+    "list_3p_developer_tools",
     "list_console_messages",
     "list_network_requests",
+    "list_webmcp_tools",
     "navigate_page",
     "performance_analyze_insight",
     "performance_start_trace",
@@ -1174,121 +1101,12 @@ pub(crate) fn is_page_scoped_tool(name: &str) -> bool {
     PAGE_SCOPED_TOOLS.contains(&name)
 }
 
-pub(crate) fn forward_line(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    line: &str,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-) -> Result<Vec<String>, String> {
-    let Some(original_id) = extract_jsonrpc_id_value(line) else {
-        write_json_line(mcp_stdin, line)?;
-        return Ok(Vec::new());
-    };
-    let internal_id = *next_id;
-    *next_id = next_id.wrapping_add(1);
-    let forwarded = rewrite_jsonrpc_id(line, serde_json::json!(internal_id))?;
-    write_json_line(mcp_stdin, &forwarded)?;
-    let mut lines = Vec::new();
-    let deadline = Instant::now() + request_timeout_for_line(line);
-    loop {
-        let response_line = read_mcp_response_line_until_ignoring(
-            mcp_stdin,
-            mcp_reader,
-            deadline,
-            abandoned_ids,
-        )
-        .map_err(|error| {
-            if matches!(error, DaemonError::Fatal(ref message) if message == "MCP request timed out")
-            {
-                abandoned_ids.insert(internal_id, Instant::now());
-            }
-            format!("{error:?}")
-        })?;
-        if extract_jsonrpc_id(&response_line) == Some(internal_id) {
-            lines.push(rewrite_jsonrpc_id(&response_line, original_id.clone())?);
-            return Ok(lines);
-        }
-        // Notifications from the MCP server (notifications/cancelled etc.) are control messages
-        // between the daemon and MCP; mixing them into the client's JSON-RPC stream would mislead
-        // the client.
-        if json_method_starts_with(&response_line, "notifications/") {
-            eprintln!("mcp_notification dropped={response_line}");
-            continue;
-        }
-        lines.push(response_line);
-    }
+fn forward_line(mcp: &McpConnection, line: &str) -> Result<Vec<String>, String> {
+    mcp.forward(line, request_timeout_for_line(line))
 }
 
-fn mcp_call(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-    request: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    mcp_call_until(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
-        request,
-        Instant::now() + mcp_request_timeout(),
-    )
-}
-
-fn mcp_call_until(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-    mut request: serde_json::Value,
-    deadline: Instant,
-) -> Result<serde_json::Value, String> {
-    let internal_id = *next_id;
-    *next_id = next_id.wrapping_add(1);
-    request["jsonrpc"] = serde_json::json!("2.0");
-    request["id"] = serde_json::json!(internal_id);
-    write_json_line(mcp_stdin, &request.to_string())?;
-    loop {
-        let response_line = read_mcp_response_line_until_ignoring(
-            mcp_stdin,
-            mcp_reader,
-            deadline,
-            abandoned_ids,
-        )
-        .map_err(|error| {
-            if matches!(error, DaemonError::Fatal(ref message) if message == "MCP request timed out")
-            {
-                abandoned_ids.insert(internal_id, Instant::now());
-            }
-            format!("{error:?}")
-        })?;
-        if extract_jsonrpc_id(&response_line) == Some(internal_id) {
-            return serde_json::from_str(&response_line)
-                .map_err(|error| format!("failed to parse MCP response: {error}"));
-        }
-    }
-}
-
-fn probe_mcp_runtime(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-) -> Result<(), String> {
-    let _ = mcp_call_until(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
-        serde_json::json!({
-            "method": "tools/list",
-            "params": {}
-        }),
-        Instant::now() + mcp_probe_timeout(),
-    )?;
-    Ok(())
+fn mcp_call(mcp: &McpConnection, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    mcp.call(request, mcp_request_timeout())
 }
 
 fn selected_page_id(response: &serde_json::Value) -> Option<u64> {
@@ -1349,17 +1167,9 @@ fn response_page_entries(response: &serde_json::Value) -> Vec<PageEntry> {
         .unwrap_or_default()
 }
 
-fn list_page_ids(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-) -> Result<Vec<u64>, String> {
+fn list_page_ids(mcp: &McpConnection) -> Result<Vec<u64>, String> {
     let response = mcp_call(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
+        mcp,
         serde_json::json!({
             "method": "tools/call",
             "params": {
@@ -1372,20 +1182,13 @@ fn list_page_ids(
 }
 
 fn close_respawned_daemon_pages(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
+    mcp: &McpConnection,
     pages: Vec<PageCleanup>,
 ) -> Result<(), String> {
     if pages.is_empty() {
         return Ok(());
     }
-    let response = mcp_call_until(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
+    let response = mcp.call(
         serde_json::json!({
             "method": "tools/call",
             "params": {
@@ -1393,7 +1196,7 @@ fn close_respawned_daemon_pages(
                 "arguments": {}
             }
         }),
-        Instant::now() + mcp_probe_timeout(),
+        mcp_probe_timeout(),
     )?;
     let entries = response_page_entries(&response);
     let mut open_count = entries.len();
@@ -1420,11 +1223,7 @@ fn close_respawned_daemon_pages(
         }) else {
             continue;
         };
-        let _ = mcp_call_until(
-            mcp_stdin,
-            mcp_reader,
-            next_id,
-            abandoned_ids,
+        let _ = mcp.call(
             serde_json::json!({
                 "method": "tools/call",
                 "params": {
@@ -1432,7 +1231,7 @@ fn close_respawned_daemon_pages(
                     "arguments": { "pageId": entry.id }
                 }
             }),
-            Instant::now() + mcp_probe_timeout(),
+            mcp_probe_timeout(),
         )?;
         closed_ids.insert(entry.id);
         open_count -= 1;
@@ -1456,11 +1255,7 @@ fn close_respawned_daemon_pages(
         if *count == 0 {
             continue;
         }
-        let _ = mcp_call_until(
-            mcp_stdin,
-            mcp_reader,
-            next_id,
-            abandoned_ids,
+        let _ = mcp.call(
             serde_json::json!({
                 "method": "tools/call",
                 "params": {
@@ -1468,7 +1263,7 @@ fn close_respawned_daemon_pages(
                     "arguments": { "pageId": entry.id }
                 }
             }),
-            Instant::now() + mcp_probe_timeout(),
+            mcp_probe_timeout(),
         )?;
         *count -= 1;
         open_count -= 1;
@@ -1476,23 +1271,15 @@ fn close_respawned_daemon_pages(
     Ok(())
 }
 
-fn close_daemon_pages(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-    pages: Vec<PageCleanup>,
-) -> Result<(), String> {
+/// Closes the pages; the caller holds the tab lock.
+fn close_daemon_pages(mcp: &McpConnection, pages: Vec<PageCleanup>) -> Result<(), String> {
     for page in pages {
-        let current = list_page_ids(mcp_stdin, mcp_reader, next_id, abandoned_ids)?;
+        let current = list_page_ids(mcp)?;
         if current.len() <= 1 || !current.contains(&page.page_id) {
             continue;
         }
         let _ = mcp_call(
-            mcp_stdin,
-            mcp_reader,
-            next_id,
-            abandoned_ids,
+            mcp,
             serde_json::json!({
                 "method": "tools/call",
                 "params": {
@@ -1506,13 +1293,10 @@ fn close_daemon_pages(
 }
 
 fn ensure_session_page(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     sessions: &SharedSessions,
     session_id: &str,
     port: Option<u16>,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
 ) -> Result<u64, String> {
     {
         let (lock, _) = &**sessions;
@@ -1526,16 +1310,14 @@ fn ensure_session_page(
             return Ok(page_id);
         }
     }
+    let _tabs = tab_changes();
     // Diff the CDP targets before and after new_page to pin down the target id of the assigned tab.
     // Several about:blank tabs can coexist, so matching by URL cannot identify it.
     let before = port
         .and_then(|port| cdp::page_target_ids(port).ok())
         .unwrap_or_default();
     let response = mcp_call(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
+        mcp,
         serde_json::json!({
             "method": "tools/call",
             "params": {
@@ -1547,18 +1329,8 @@ fn ensure_session_page(
     let page_id = selected_page_id(&response)
         .ok_or_else(|| "failed to determine the allocated page id".to_string())?;
     let target_id = port.and_then(|port| {
-        added_target_id(port, &before).or_else(|| {
-            pin_page_target(
-                mcp_stdin,
-                mcp_reader,
-                next_id,
-                abandoned_ids,
-                port,
-                page_id,
-                Some("about:blank"),
-            )
-            .ok()
-        })
+        added_target_id(port, &before)
+            .or_else(|| pin_page_target(mcp, port, page_id, Some("about:blank")).ok())
     });
     {
         let (lock, _) = &**sessions;
@@ -1582,10 +1354,7 @@ fn added_target_id(port: u16, before: &[String]) -> Option<String> {
 }
 
 fn pin_page_target(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
+    mcp: &McpConnection,
     port: u16,
     page_id: u64,
     url: Option<&str>,
@@ -1598,10 +1367,7 @@ fn pin_page_target(
     }
     let token = generate_session_id();
     let response = mcp_call(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
+        mcp,
         serde_json::json!({
             "method": "tools/call",
             "params": {
@@ -1638,13 +1404,10 @@ fn pin_page_target(
 }
 
 fn ensure_session_target(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: &str,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
 ) -> Result<String, String> {
     if let Some(target_id) = session_target_id(sessions, session_id) {
         return Ok(target_id);
@@ -1654,10 +1417,7 @@ fn ensure_session_target(
         session_page(sessions, session_id).ok_or_else(|| "session has no page".to_string())?;
     let url = session_page_url(sessions, session_id);
     let target_id = pin_page_target(
-        mcp_stdin,
-        mcp_reader,
-        next_id,
-        abandoned_ids,
+        mcp,
         port,
         page_id,
         url.as_deref(),
@@ -1786,20 +1546,19 @@ pub(crate) fn is_native_tool(name: &str) -> bool {
     )
 }
 
-/// Whether the daemon runs this call itself. `evaluate_script` with element uids in `args` goes to
-/// chrome-devtools-mcp, which owns the snapshot the uids come from.
+/// Whether the daemon runs this call itself. `evaluate_script` with element uids in `args` needs
+/// chrome-devtools-mcp's snapshot, so that call goes to MCP.
 pub(crate) fn runs_natively(name: &str, arguments: Option<&serde_json::Value>) -> bool {
     if !is_native_tool(name) {
         return false;
     }
-    if name == "evaluate_script" {
-        let has_uid_args = arguments
+    match name {
+        "evaluate_script" => !arguments
             .and_then(|arguments| arguments.get("args"))
             .and_then(|args| args.as_array())
-            .is_some_and(|args| !args.is_empty());
-        return !has_uid_args;
+            .is_some_and(|args| !args.is_empty()),
+        _ => true,
     }
-    true
 }
 
 fn native_tool_defs() -> Vec<serde_json::Value> {
@@ -1821,7 +1580,7 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "screenshot_quiet",
-            "description": "Daemon-native: capture the session page directly with CDP (the visible viewport by default, the whole page with fullPage, or one element with selector), without selecting or foregrounding the page and without entering the MCP tool queue.",
+            "description": "Daemon-native: capture the session page directly with CDP (the visible viewport by default, the whole page with fullPage, or one element with selector), without selecting or foregrounding the page and without entering chrome-devtools-mcp's queues.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1924,7 +1683,7 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "print_pdf_quiet",
-            "description": "Daemon-native: save the session page as a PDF with Page.printToPDF, without foregrounding the tab or entering the MCP queue. Use it to keep invoices, receipts and emails as they were rendered. filePath must be absolute and under $HOME or the OS temp directory.",
+            "description": "Daemon-native: save the session page as a PDF with Page.printToPDF, without foregrounding the tab or entering chrome-devtools-mcp's queues. Use it to keep invoices, receipts and emails as they were rendered. filePath must be absolute and under $HOME or the OS temp directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1938,7 +1697,7 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "close_page_quiet",
-            "description": "Daemon-native: close the session's own tab through the DevTools HTTP endpoint. The MCP close_page queues behind the tool mutex, so it cannot reach a tab that is holding the mutex open (a JavaScript dialog, a tool that never returns). Closing that tab releases the mutex. The session picks up a fresh tab on its next call.",
+            "description": "Daemon-native: close the session's own tab through the DevTools HTTP endpoint. The MCP close_page is a whole-browser call that waits for every running page call, including one stuck on the tab (a JavaScript dialog, a tool that never returns); closing the tab ends that call. The session picks up a fresh tab on its next call.",
             "inputSchema": {"type": "object", "properties": {}}
         }),
         serde_json::json!({
@@ -1956,7 +1715,7 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "evaluate_script",
-            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): evaluate JavaScript in the session page with CDP Runtime.evaluate, on its own connection instead of the MCP tool queue, so a slow script does not hold up other sessions. Returns the result as JSON, so returned values have to be JSON-serializable. Calls with element uids in args are passed to chrome-devtools-mcp. JavaScript dialogs follow the daemon's policy (alert and beforeunload accepted, confirm and prompt dismissed).",
+            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): evaluate JavaScript in the session page with CDP Runtime.evaluate, on its own connection, outside chrome-devtools-mcp, where evaluate_script is a whole-browser call that waits for and holds up every session. Returns the result as JSON, so returned values have to be JSON-serializable. Calls with element uids in args are passed to chrome-devtools-mcp. JavaScript dialogs follow the daemon's policy (alert and beforeunload accepted, confirm and prompt dismissed).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1972,7 +1731,7 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "navigate_page",
-            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): go to a URL, or back, forward, or reload, in the session page with CDP, then wait until the new document has loaded. Runs on its own connection instead of the MCP tool queue.",
+            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): go to a URL, or back, forward, or reload, in the session page with CDP, then wait until the new document has loaded. Runs on its own connection, outside chrome-devtools-mcp's queues.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2477,7 +2236,7 @@ pub(crate) fn try_native_tool(
         return None;
     }
     // A fresh session has no MCP page id yet. Let the router allocate and record
-    // one once; after that, native tools can keep bypassing the MCP queue.
+    // one once; after that, native tools do not go through MCP.
     let session_id = session_id?;
     session_page(sessions, session_id)?;
     // A session whose target id is unresolved has to resolve it from MCP's page id, so leave it to
@@ -3033,22 +2792,19 @@ fn upload_file_fallback_response(line: &str) -> Vec<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn route_request(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: Option<&str>,
     line: &str,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
     upload_file_cdp_fallback: bool,
 ) -> Result<Vec<String>, String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids);
+        return forward_line(mcp, line);
     };
     let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if method == "tools/list" {
-        let mut lines = forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids)?;
+        let mut lines = forward_line(mcp, line)?;
         if let Some(last) = lines.last_mut() {
             *last = strip_page_id_schema(last);
             *last = inject_native_tool_defs(last);
@@ -3059,7 +2815,7 @@ fn route_request(
         return Ok(lines);
     }
     if method != "tools/call" {
-        return forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids);
+        return forward_line(mcp, line);
     }
     let name = value
         .get("params")
@@ -3068,65 +2824,25 @@ fn route_request(
         .unwrap_or("")
         .to_string();
     match name.as_str() {
-        "new_page" => route_new_page(
-            mcp_stdin,
-            mcp_reader,
-            profile,
-            sessions,
-            session_id,
-            value,
-            next_id,
-            abandoned_ids,
-        ),
+        "new_page" => route_new_page(mcp, profile, sessions, session_id, value),
         "list_pages" => {
-            let lines = forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids)?;
+            let lines = {
+                let _tabs = tab_changes();
+                forward_line(mcp, line)?
+            };
             Ok(annotate_session_page(
                 lines,
                 session_id.and_then(|id| session_page(sessions, id)),
             ))
         }
-        "select_page" => route_select_page(
-            mcp_stdin,
-            mcp_reader,
-            profile,
-            sessions,
-            session_id,
-            &value,
-            line,
-            next_id,
-            abandoned_ids,
-        ),
-        "close_page" => route_close_page(
-            mcp_stdin,
-            mcp_reader,
-            sessions,
-            session_id,
-            &value,
-            next_id,
-            abandoned_ids,
-        ),
+        "select_page" => route_select_page(mcp, profile, sessions, session_id, &value, line),
+        "close_page" => route_close_page(mcp, sessions, session_id, &value),
         other if runs_natively(other, value.pointer("/params/arguments")) => {
             let Some(session_id) = session_id else {
                 return Err("native tool requires a bound session".to_string());
             };
-            ensure_session_page(
-                mcp_stdin,
-                mcp_reader,
-                sessions,
-                session_id,
-                current_port(profile),
-                next_id,
-                abandoned_ids,
-            )?;
-            if let Err(message) = ensure_session_target(
-                mcp_stdin,
-                mcp_reader,
-                profile,
-                sessions,
-                session_id,
-                next_id,
-                abandoned_ids,
-            ) {
+            ensure_session_page(mcp, sessions, session_id, current_port(profile))?;
+            if let Err(message) = ensure_session_target(mcp, profile, sessions, session_id) {
                 let id = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
                 return Ok(native_tool_response(
                     id,
@@ -3148,15 +2864,7 @@ fn route_request(
             if let Some(message) = page_scoped_arguments_error(&value) {
                 return Ok(request_error_line(&value, &message));
             }
-            let page_id = ensure_session_page(
-                mcp_stdin,
-                mcp_reader,
-                sessions,
-                session_id,
-                current_port(profile),
-                next_id,
-                abandoned_ids,
-            )?;
+            let page_id = ensure_session_page(mcp, sessions, session_id, current_port(profile))?;
             let mut forwarded = value;
             if let Some(log) = upload_log.as_mut() {
                 let target_id = session_target_id(sessions, session_id);
@@ -3192,13 +2900,7 @@ fn route_request(
             } else {
                 None
             };
-            let lines = forward_line(
-                mcp_stdin,
-                mcp_reader,
-                &forwarded.to_string(),
-                next_id,
-                abandoned_ids,
-            )?;
+            let lines = forward_line(mcp, &forwarded.to_string())?;
             let lines = if let Some(request_id) = upload_request_id.as_deref() {
                 let needs_fallback =
                     lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true);
@@ -3279,7 +2981,7 @@ fn route_request(
             }
             rewrite_uid_responses(lines, sessions, session_id, page_id)
         }
-        _ => forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids),
+        _ => forward_line(mcp, line),
     }
 }
 
@@ -3292,14 +2994,11 @@ fn annotate_session_page(mut lines: Vec<String>, page_id: Option<u64>) -> Vec<St
 
 #[allow(clippy::too_many_arguments)]
 fn route_new_page(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: Option<&str>,
     value: serde_json::Value,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
 ) -> Result<Vec<String>, String> {
     let mut forwarded = value;
     let url = forwarded
@@ -3323,33 +3022,18 @@ fn route_new_page(
             .or_insert_with(|| serde_json::json!(true));
     }
     let port = current_port(profile);
+    let _tabs = tab_changes();
     let before = port
         .and_then(|port| cdp::page_target_ids(port).ok())
         .unwrap_or_default();
-    let lines = forward_line(
-        mcp_stdin,
-        mcp_reader,
-        &forwarded.to_string(),
-        next_id,
-        abandoned_ids,
-    )?;
+    let lines = forward_line(mcp, &forwarded.to_string())?;
     if let (Some(session_id), Some(last)) = (session_id, lines.last()) {
         if let Ok(response) = serde_json::from_str::<serde_json::Value>(last) {
             if let Some(page_id) = selected_page_id(&response) {
                 let _ = record_session_page(sessions, session_id, page_id, true, url.clone());
                 if let Some(port) = port {
-                    let target_id = added_target_id(port, &before).or_else(|| {
-                        pin_page_target(
-                            mcp_stdin,
-                            mcp_reader,
-                            next_id,
-                            abandoned_ids,
-                            port,
-                            page_id,
-                            url.as_deref(),
-                        )
-                        .ok()
-                    });
+                    let target_id = added_target_id(port, &before)
+                        .or_else(|| pin_page_target(mcp, port, page_id, url.as_deref()).ok());
                     if let Some(target_id) = target_id {
                         set_session_target_id(sessions, session_id, Some(target_id.clone()));
                         attach_dialog_watcher(sessions, session_id, port, &target_id);
@@ -3363,22 +3047,20 @@ fn route_new_page(
 
 #[allow(clippy::too_many_arguments)]
 fn route_select_page(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: Option<&str>,
     value: &serde_json::Value,
     line: &str,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
 ) -> Result<Vec<String>, String> {
     let requested = value
         .get("params")
         .and_then(|params| params.get("arguments"))
         .and_then(|arguments| arguments.get("pageId"))
         .and_then(|page_id| page_id.as_u64());
-    let lines = forward_line(mcp_stdin, mcp_reader, line, next_id, abandoned_ids)?;
+    let _tabs = tab_changes();
+    let lines = forward_line(mcp, line)?;
     if let (Some(session_id), Some(page_id)) = (session_id, requested) {
         let response = lines
             .last()
@@ -3399,28 +3081,17 @@ fn route_select_page(
                 })
                 .filter(|url| !url.is_empty());
             let _ = record_session_page(sessions, session_id, page_id, false, url);
-            let _ = ensure_session_target(
-                mcp_stdin,
-                mcp_reader,
-                profile,
-                sessions,
-                session_id,
-                next_id,
-                abandoned_ids,
-            );
+            let _ = ensure_session_target(mcp, profile, sessions, session_id);
         }
     }
     Ok(lines)
 }
 
 fn route_close_page(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
+    mcp: &McpConnection,
     sessions: &SharedSessions,
     session_id: Option<&str>,
     value: &serde_json::Value,
-    next_id: &mut u64,
-    abandoned_ids: &mut HashMap<u64, Instant>,
 ) -> Result<Vec<String>, String> {
     let mut forwarded = value.clone();
     let requested = forwarded
@@ -3431,27 +3102,14 @@ fn route_close_page(
     let page_id = match (session_id, requested) {
         (_, Some(page_id)) => Some(page_id),
         (Some(session_id), None) => {
-            let page_id = ensure_session_page(
-                mcp_stdin,
-                mcp_reader,
-                sessions,
-                session_id,
-                None,
-                next_id,
-                abandoned_ids,
-            )?;
+            let page_id = ensure_session_page(mcp, sessions, session_id, None)?;
             inject_page_id(&mut forwarded, page_id);
             Some(page_id)
         }
         _ => None,
     };
-    let lines = forward_line(
-        mcp_stdin,
-        mcp_reader,
-        &forwarded.to_string(),
-        next_id,
-        abandoned_ids,
-    )?;
+    let _tabs = tab_changes();
+    let lines = forward_line(mcp, &forwarded.to_string())?;
     if let (Some(session_id), Some(page_id)) = (session_id, page_id) {
         if session_page(sessions, session_id) == Some(page_id) {
             let (lock, _) = &**sessions;
@@ -3517,15 +3175,25 @@ fn client_disconnected(stream: &UnixStream) -> Result<bool, DaemonError> {
     }
 }
 
+/// Where a forwarded request's response arrives, and how its thread learns the client is gone.
+pub(crate) struct ForwardResponse {
+    lines: mpsc::Receiver<Result<Vec<String>, String>>,
+    client_gone: Arc<AtomicBool>,
+}
+
 fn wait_forward_response(
     stream: &UnixStream,
-    response: mpsc::Receiver<Result<Vec<String>, String>>,
+    response: ForwardResponse,
 ) -> Result<Vec<String>, DaemonError> {
     loop {
-        match response.recv_timeout(Duration::from_millis(50)) {
+        match response.lines.recv_timeout(Duration::from_millis(50)) {
             Ok(result) => return result.map_err(DaemonError::Fatal),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if client_disconnected(stream)? {
+                    // The request keeps running in MCP. Keep the session bound until it ends, so
+                    // no other binder works on the same session (and its tab) meanwhile.
+                    response.client_gone.store(true, Ordering::SeqCst);
+                    let _ = response.lines.recv();
                     return Err(DaemonError::Client(
                         "daemon client disconnected during MCP forward".to_string(),
                     ));
@@ -3691,110 +3359,6 @@ pub(crate) fn handle_daemon_client(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn read_mcp_response_line(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-) -> Result<String, DaemonError> {
-    read_mcp_response_line_until(
-        mcp_stdin,
-        mcp_reader,
-        Instant::now() + mcp_request_timeout(),
-    )
-}
-
-pub(crate) fn read_mcp_response_line_until(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    deadline: Instant,
-) -> Result<String, DaemonError> {
-    // A response line (possibly several MB) spans multiple reads. Keep the buffer outside the retry
-    // loop so a partially read line survives across WouldBlock.
-    let mut response_line = String::new();
-    loop {
-        let bytes = match mcp_reader.read_line(&mut response_line) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(DaemonError::Fatal("MCP request timed out".to_string()));
-                }
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => {
-                return Err(DaemonError::Fatal(format!(
-                    "failed to read MCP response: {error}"
-                )));
-            }
-        };
-        if bytes == 0 {
-            return Err(DaemonError::Fatal(
-                "chrome-devtools-mcp closed stdout before responding".to_string(),
-            ));
-        }
-        if !response_line.ends_with('\n') {
-            // Ok without a newline only happens right before EOF; the next read detects EOF (bytes
-            // == 0).
-            continue;
-        }
-        let line = response_line.trim_end().to_string();
-        response_line.clear();
-        if json_has_method(&line, "roots/list") {
-            if let Some(id) = extract_jsonrpc_id(&line) {
-                write_json_line(mcp_stdin, &roots_list_response(id)).map_err(DaemonError::Fatal)?;
-            }
-            continue;
-        }
-        return Ok(line);
-    }
-}
-
-fn read_mcp_response_line_until_ignoring(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    deadline: Instant,
-    abandoned_ids: &mut HashMap<u64, Instant>,
-) -> Result<String, DaemonError> {
-    loop {
-        let response_line = read_mcp_response_line_until(mcp_stdin, mcp_reader, deadline)?;
-        if let Some(id) = extract_jsonrpc_id(&response_line) {
-            if let Some(abandoned_at) = abandoned_ids.remove(&id) {
-                eprintln!(
-                    "abandoned_response internal_id={id} arrived_after_timeout_ms={} is_error={}",
-                    abandoned_at.elapsed().as_millis(),
-                    response_line.contains("\"isError\":true")
-                        || response_line.contains("\"error\"")
-                );
-                continue;
-            }
-        }
-        return Ok(response_line);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn drain_pending_mcp_response(
-    mcp_stdin: &mut impl Write,
-    mcp_reader: &mut impl BufRead,
-    pending_id: u64,
-    already_read_line: &str,
-) -> Result<(), DaemonError> {
-    if extract_jsonrpc_id(already_read_line) == Some(pending_id) {
-        return Ok(());
-    }
-    loop {
-        let response_line = read_mcp_response_line(mcp_stdin, mcp_reader)?;
-        if extract_jsonrpc_id(&response_line) == Some(pending_id) {
-            return Ok(());
-        }
-    }
-}
-
 pub(crate) enum ControlOutcome {
     Continue,
     CloseConnection,
@@ -3832,9 +3396,9 @@ pub(crate) fn handle_control_command(
             write_control_line(
                 stream,
                 &format!(
-                    "daemon=ready version={} sessions={count} active_sessions={active} pages={pages} queued_mcp_requests={} max_control_latency_ms={} max_forward_latency_ms={} diagnostic_window_secs={} mcp_port={mcp_port} disabled_tools_source={} disabled_tools={}",
+                    "daemon=ready version={} sessions={count} active_sessions={active} pages={pages} mcp_requests_in_flight={} max_control_latency_ms={} max_forward_latency_ms={} diagnostic_window_secs={} mcp_port={mcp_port} disabled_tools_source={} disabled_tools={}",
                     env!("CARGO_PKG_VERSION"),
-                    router.queued_requests(),
+                    router.requests_in_flight(),
                     diagnostics.max_control_latency_ms,
                     diagnostics.max_forward_latency_ms,
                     diagnostics.window_secs,

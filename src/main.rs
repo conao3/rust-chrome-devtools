@@ -8,6 +8,7 @@ mod error;
 mod frame;
 mod grammar;
 mod lock;
+mod mcp;
 mod output;
 mod router;
 mod tool_filter;

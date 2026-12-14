@@ -19,7 +19,9 @@ Tools in a profile's disabled_tools (default: take_screenshot, lighthouse_audit,
 performance_*, screencast_*, wait_for, resize_page; config key or CHROME_DEVTOOLS_DISABLED_TOOLS in the
 daemon's environment) are hidden from tools/list, and a call of one fails with the replacement to use
 (take_screenshot -> screenshot_quiet, wait_for -> wait_for_js). daemon get-daemon-status shows the list as
-DisabledTools. evaluate_script and navigate_page run in the daemon over CDP, outside the MCP tool queue.
+DisabledTools. Page tools of different sessions run concurrently in chrome-devtools-mcp; whole-browser
+tools (new_page, list_pages, emulate, ...) wait for them. evaluate_script and navigate_page run in the daemon
+over CDP, outside chrome-devtools-mcp.
 
 Examples:
   SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)
@@ -132,7 +134,7 @@ enum DaemonCommand {
     /// Start the background daemon for the profile, or report the one already running
     #[command(name = "start-daemon")]
     Start(ProfileArgs),
-    /// Show the daemon's version, sessions, tabs, queue, latency, Chrome reachability, and exit history; every profile without --profile
+    /// Show the daemon's version, sessions, tabs, MCP requests in flight, latency, Chrome reachability, and exit history; every profile without --profile
     #[command(name = "get-daemon-status")]
     Status(ProfileScopeArgs),
     /// Stop the daemon. Refused while sessions exist unless --force (their sessions are destroyed)
@@ -805,8 +807,8 @@ fn daemon_status(profile: &Profile) -> Result<Value> {
                 .collect();
             map.insert("Pages".to_string(), Value::Array(pages));
             map.insert(
-                "QueuedMcpRequests".to_string(),
-                field("queued_mcp_requests"),
+                "McpRequestsInFlight".to_string(),
+                field("mcp_requests_in_flight"),
             );
             map.insert(
                 "MaxControlLatencyMs".to_string(),

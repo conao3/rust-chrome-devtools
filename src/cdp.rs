@@ -583,7 +583,7 @@ pub(crate) fn screenshot_quiet(
 }
 
 /// Saves the page as a PDF. Used to keep records (invoices, receipts, emails) as they are. Does not
-/// bring the tab to the front and bypasses the MCP queue.
+/// bring the tab to the front and does not go through chrome-devtools-mcp.
 pub(crate) fn print_pdf_quiet(
     port: u16,
     target_id: &str,
@@ -1507,8 +1507,8 @@ fn evaluation_error(error: String) -> String {
 
 /// Runs `source` in the session's tab with `Runtime.evaluate` and returns what
 /// chrome-devtools-mcp's `evaluate_script` would print: the `JSON.stringify` text of the result,
-/// or `None` for `undefined`. The call waits on its own CDP connection, never on the MCP tool
-/// mutex.
+/// or `None` for `undefined`. The call waits on its own CDP connection, never in
+/// chrome-devtools-mcp's queues.
 pub(crate) fn evaluate_script(
     port: u16,
     target_id: &str,

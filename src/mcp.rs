@@ -1,0 +1,574 @@
+//! A multiplexed JSON-RPC connection to one chrome-devtools-mcp process.
+//!
+//! Every caller writes its request under a short stdin lock and waits on its own channel; one
+//! reader thread routes each response to the caller whose id it carries.
+//!
+//! chrome-devtools-mcp runs page tools (`concurrency: 'page'`) on a queue per page, so they run
+//! concurrently across pages, and every other tool on its context queue, which waits for all page
+//! queues. The connection mirrors that with a read-write gate (page tools read, the rest write)
+//! and starts a request's timeout once the gate admits it, so time spent waiting behind another
+//! session's tool never counts against a request.
+
+use crate::router::{
+    extract_jsonrpc_id, extract_jsonrpc_id_value, json_has_method, json_method_starts_with,
+    rewrite_jsonrpc_id, roots_list_response, write_json_line,
+};
+use std::collections::HashMap;
+use std::io::BufRead;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+pub(crate) const TIMEOUT_MESSAGE: &str = "MCP request timed out";
+pub(crate) const CLOSED_MESSAGE: &str = "chrome-devtools-mcp closed stdout before responding";
+
+/// Tools chrome-devtools-mcp 1.12 declares with `concurrency: 'page'`.
+const PAGE_QUEUE_TOOLS: &[&str] = &[
+    "click",
+    "click_at",
+    "drag",
+    "execute_3p_developer_tool",
+    "execute_webmcp_tool",
+    "fill",
+    "fill_form",
+    "get_console_message",
+    "get_css_styles",
+    "get_network_request",
+    "get_tab_id",
+    "handle_dialog",
+    "hover",
+    "list_3p_developer_tools",
+    "list_console_messages",
+    "list_network_requests",
+    "list_webmcp_tools",
+    "navigate_page",
+    "press_key",
+    "take_screenshot",
+    "take_snapshot",
+    "type_text",
+    "upload_file",
+    "wait_for",
+];
+
+/// Tools that run outside every queue (`concurrency: 'none'`).
+const UNQUEUED_TOOLS: &[&str] = &["get_devtools_comments"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Queue {
+    /// Protocol requests such as tools/list and unqueued tools.
+    None,
+    Page,
+    Context,
+}
+
+pub(crate) fn queue_for(request: &serde_json::Value) -> Queue {
+    if request.get("method").and_then(|method| method.as_str()) != Some("tools/call") {
+        return Queue::None;
+    }
+    let name = request
+        .pointer("/params/name")
+        .and_then(|name| name.as_str())
+        .unwrap_or("");
+    if UNQUEUED_TOOLS.contains(&name) {
+        Queue::None
+    } else if PAGE_QUEUE_TOOLS.contains(&name)
+        && request.pointer("/params/arguments/pageId").is_some()
+    {
+        // Without a pageId, chrome-devtools-mcp runs a page tool on its context queue.
+        Queue::Page
+    } else {
+        Queue::Context
+    }
+}
+
+/// Admits requests the way chrome-devtools-mcp's task runner starts them: page requests together,
+/// a context request alone, and a waiting context request ahead of later page requests.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+}
+
+/// Holds a place in the gate until it is dropped, which happens when MCP answers the request (or
+/// the connection closes), not when the caller stops waiting.
+struct GateTicket {
+    gate: Arc<Gate>,
+    queue: Queue,
+}
+
+impl Gate {
+    fn enter(gate: &Arc<Gate>, queue: Queue) -> GateTicket {
+        let mut state = gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        match queue {
+            Queue::None => {}
+            Queue::Page => {
+                while state.writer || state.waiting_writers > 0 {
+                    state = gate.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+                }
+                state.readers += 1;
+            }
+            Queue::Context => {
+                state.waiting_writers += 1;
+                while state.writer || state.readers > 0 {
+                    state = gate.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+                }
+                state.waiting_writers -= 1;
+                state.writer = true;
+            }
+        }
+        GateTicket {
+            gate: Arc::clone(gate),
+            queue,
+        }
+    }
+}
+
+impl Drop for GateTicket {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        match self.queue {
+            Queue::None => return,
+            Queue::Page => state.readers -= 1,
+            Queue::Context => state.writer = false,
+        }
+        self.gate.changed.notify_all();
+    }
+}
+
+pub(crate) struct McpConnection {
+    stdin: Mutex<Box<dyn Write + Send>>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<String>>>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+    generation: u64,
+    gate: Arc<Gate>,
+}
+
+impl McpConnection {
+    /// Takes over an initialized MCP stdio pair and starts the reader thread.
+    pub(crate) fn start(
+        stdin: Box<dyn Write + Send>,
+        reader: Box<dyn BufRead + Send>,
+        generation: u64,
+    ) -> Arc<Self> {
+        let connection = Arc::new(Self {
+            stdin: Mutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(10_000),
+            closed: AtomicBool::new(false),
+            generation,
+            gate: Arc::default(),
+        });
+        let for_reader = Arc::clone(&connection);
+        thread::spawn(move || for_reader.read_loop(reader));
+        connection
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn read_loop(&self, mut reader: Box<dyn BufRead + Send>) {
+        let mut buffer = String::new();
+        loop {
+            buffer.clear();
+            match reader.read_line(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("warning: failed to read MCP output: {error}");
+                    break;
+                }
+            }
+            let line = buffer.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            self.dispatch(line);
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        // Dropping the senders wakes every waiting caller with a closed channel.
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+    }
+
+    fn dispatch(&self, line: &str) {
+        if json_has_method(line, "roots/list") {
+            if let Some(id) = extract_jsonrpc_id(line) {
+                if let Err(error) = self.write_line(&roots_list_response(id)) {
+                    eprintln!("warning: failed to answer MCP roots/list: {error}");
+                }
+            }
+            return;
+        }
+        if json_method_starts_with(line, "notifications/") {
+            eprintln!("mcp_notification dropped={line}");
+            return;
+        }
+        let Some(id) = extract_jsonrpc_id(line) else {
+            eprintln!("mcp_unrouted_line dropped={line}");
+            return;
+        };
+        let sender = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&id));
+        match sender {
+            Some(sender) => {
+                let _ = sender.send(line.to_string());
+            }
+            None => eprintln!(
+                "abandoned_response internal_id={id} is_error={}",
+                line.contains("\"isError\":true") || line.contains("\"error\"")
+            ),
+        }
+    }
+
+    fn write_line(&self, line: &str) -> Result<(), String> {
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|_| "MCP stdin lock poisoned".to_string())?;
+        write_json_line(&mut *stdin, line)
+    }
+
+    /// Sends a request whose id is replaced by an internal one and waits for its response line.
+    /// The timeout starts once the gate admits the request; a response that arrives after it is
+    /// logged and dropped, and frees the request's place in the gate.
+    fn exchange(
+        &self,
+        mut request: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let ticket = Gate::enter(&self.gate, queue_for(&request));
+        if self.is_closed() {
+            return Err(CLOSED_MESSAGE.to_string());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        request["jsonrpc"] = serde_json::json!("2.0");
+        request["id"] = serde_json::json!(id);
+        let (sender, receiver) = mpsc::channel();
+        self.pending
+            .lock()
+            .map_err(|_| "MCP pending map poisoned".to_string())?
+            .insert(id, sender);
+        if let Err(error) = self.write_line(&request.to_string()) {
+            self.forget(id);
+            return Err(error);
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(line) => Ok(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // MCP keeps running the tool. Keep its place in the gate until it answers, so the
+                // next request's timeout does not start while it still waits behind this one.
+                let timed_out_at = std::time::Instant::now();
+                thread::spawn(move || {
+                    let late = receiver.recv();
+                    eprintln!(
+                        "abandoned_response internal_id={id} arrived_after_timeout_ms={} answered={}",
+                        timed_out_at.elapsed().as_millis(),
+                        late.is_ok()
+                    );
+                    drop(ticket);
+                });
+                Err(TIMEOUT_MESSAGE.to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CLOSED_MESSAGE.to_string()),
+        }
+    }
+
+    fn forget(&self, id: u64) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&id);
+        }
+    }
+
+    /// Calls MCP and returns the parsed response.
+    pub(crate) fn call(
+        &self,
+        request: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let line = self.exchange(request, timeout)?;
+        serde_json::from_str(&line)
+            .map_err(|error| format!("failed to parse MCP response: {error}"))
+    }
+
+    /// Forwards a client's JSON-RPC line and returns the response with the client's id restored.
+    /// A notification (no id) is written and answers nothing.
+    pub(crate) fn forward(&self, line: &str, timeout: Duration) -> Result<Vec<String>, String> {
+        let Some(original_id) = extract_jsonrpc_id_value(line) else {
+            self.write_line(line)?;
+            return Ok(Vec::new());
+        };
+        let request: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| format!("failed to parse client request: {error}"))?;
+        let response = self.exchange(request, timeout)?;
+        Ok(vec![rewrite_jsonrpc_id(&response, original_id)?])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::os::unix::net::UnixStream;
+
+    /// Starts a connection over a socket pair and returns the far end, which plays the MCP server.
+    fn connection() -> (Arc<McpConnection>, BufReader<UnixStream>, UnixStream) {
+        let (near, far) = UnixStream::pair().unwrap();
+        let connection = McpConnection::start(
+            Box::new(near.try_clone().unwrap()),
+            Box::new(BufReader::new(near)),
+            3,
+        );
+        (connection, BufReader::new(far.try_clone().unwrap()), far)
+    }
+
+    fn read_request(server: &mut BufReader<UnixStream>) -> serde_json::Value {
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn deadline() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    #[test]
+    fn responses_reach_their_callers_out_of_order() {
+        let (mcp, mut server, mut server_out) = connection();
+        let first = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.forward(
+                    r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"take_snapshot","arguments":{"pageId":1}}}"#,
+                    deadline(),
+                )
+            })
+        };
+        let first_request = read_request(&mut server);
+        let second = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.forward(
+                    r#"{"jsonrpc":"2.0","id":"b","method":"tools/call","params":{"name":"take_snapshot","arguments":{"pageId":2}}}"#,
+                    deadline(),
+                )
+            })
+        };
+        let second_request = read_request(&mut server);
+        assert_eq!(second_request["params"]["arguments"]["pageId"], 2);
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"n":2}}}}"#,
+            second_request["id"]
+        )
+        .unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].contains(r#""id":"b""#) && second[0].contains(r#""n":2"#));
+        assert!(!first.is_finished());
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"n":1}}}}"#,
+            first_request["id"]
+        )
+        .unwrap();
+        let first = first.join().unwrap().unwrap();
+        assert!(first[0].contains(r#""id":"a""#) && first[0].contains(r#""n":1"#));
+    }
+
+    #[test]
+    fn requests_map_to_chrome_devtools_mcp_queues() {
+        let call = |name: &str, arguments: serde_json::Value| {
+            queue_for(&serde_json::json!({
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
+        };
+        assert_eq!(
+            queue_for(&serde_json::json!({"method": "tools/list"})),
+            Queue::None
+        );
+        assert_eq!(
+            call("take_snapshot", serde_json::json!({"pageId": 2})),
+            Queue::Page
+        );
+        assert_eq!(call("take_snapshot", serde_json::json!({})), Queue::Context);
+        assert_eq!(
+            call("evaluate_script", serde_json::json!({"pageId": 2})),
+            Queue::Context
+        );
+        assert_eq!(call("new_page", serde_json::json!({})), Queue::Context);
+        assert_eq!(
+            call("get_devtools_comments", serde_json::json!({})),
+            Queue::None
+        );
+    }
+
+    #[test]
+    fn a_page_tool_waits_for_a_context_tool_without_losing_its_timeout() {
+        let (mcp, mut server, mut server_out) = connection();
+        let context = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.call(
+                    serde_json::json!({"method": "tools/call", "params": {"name": "evaluate_script", "arguments": {"pageId": 1}}}),
+                    deadline(),
+                )
+            })
+        };
+        let context_request = read_request(&mut server);
+        let page = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.call(
+                    serde_json::json!({"method": "tools/call", "params": {"name": "click", "arguments": {"pageId": 2}}}),
+                    Duration::from_millis(300),
+                )
+            })
+        };
+        // The click waits in the gate longer than its own timeout without being sent.
+        thread::sleep(Duration::from_millis(600));
+        assert!(!page.is_finished());
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#,
+            context_request["id"]
+        )
+        .unwrap();
+        context.join().unwrap().unwrap();
+        let page_request = read_request(&mut server);
+        assert_eq!(page_request["params"]["name"], "click");
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"clicked":true}}}}"#,
+            page_request["id"]
+        )
+        .unwrap();
+        assert_eq!(page.join().unwrap().unwrap()["result"]["clicked"], true);
+    }
+
+    #[test]
+    fn a_timed_out_context_tool_holds_the_gate_until_mcp_answers() {
+        let (mcp, mut server, mut server_out) = connection();
+        let error = mcp
+            .call(
+                serde_json::json!({"method": "tools/call", "params": {"name": "evaluate_script", "arguments": {}}}),
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert_eq!(error, TIMEOUT_MESSAGE);
+        let late = read_request(&mut server);
+        let page = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.call(
+                    serde_json::json!({"method": "tools/call", "params": {"name": "click", "arguments": {"pageId": 2}}}),
+                    Duration::from_millis(300),
+                )
+            })
+        };
+        thread::sleep(Duration::from_millis(500));
+        assert!(!page.is_finished());
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#,
+            late["id"]
+        )
+        .unwrap();
+        let page_request = read_request(&mut server);
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"clicked":true}}}}"#,
+            page_request["id"]
+        )
+        .unwrap();
+        assert_eq!(page.join().unwrap().unwrap()["result"]["clicked"], true);
+    }
+
+    #[test]
+    fn roots_list_is_answered_by_the_reader() {
+        let (_mcp, mut server, mut server_out) = connection();
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":9,"method":"roots/list"}}"#
+        )
+        .unwrap();
+        let answer = read_request(&mut server);
+        assert_eq!(answer["id"], 9);
+        assert!(answer["result"]["roots"].is_array());
+    }
+
+    #[test]
+    fn a_late_response_is_dropped_after_the_timeout() {
+        let (mcp, mut server, mut server_out) = connection();
+        let error = mcp
+            .call(
+                serde_json::json!({"method": "tools/list"}),
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert_eq!(error, TIMEOUT_MESSAGE);
+        let late = read_request(&mut server);
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{}}}}"#,
+            late["id"]
+        )
+        .unwrap();
+        let next = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || mcp.call(serde_json::json!({"method": "tools/list"}), deadline()))
+        };
+        let request = read_request(&mut server);
+        assert_ne!(request["id"], late["id"]);
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"ok":true}}}}"#,
+            request["id"]
+        )
+        .unwrap();
+        assert_eq!(next.join().unwrap().unwrap()["result"]["ok"], true);
+    }
+
+    #[test]
+    fn closing_stdout_fails_waiting_callers() {
+        let (mcp, mut server, server_out) = connection();
+        let waiting = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || mcp.call(serde_json::json!({"method": "tools/list"}), deadline()))
+        };
+        read_request(&mut server);
+        server_out.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(waiting.join().unwrap().unwrap_err(), CLOSED_MESSAGE);
+        assert!(mcp.is_closed());
+        assert_eq!(mcp.generation(), 3);
+    }
+}

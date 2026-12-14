@@ -417,6 +417,12 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!(
+                "daemon stderr:\n{}",
+                fs::read_to_string(self.home.join("daemon.stderr")).unwrap_or_default()
+            );
+        }
         if let Some(child) = self.daemon.as_mut() {
             let _ = child.kill();
             let _ = child.wait();
@@ -3099,10 +3105,74 @@ fn daemon_status_reports_pages_and_queue() {
         serde_json::json!([page]),
         "status: {status}"
     );
-    assert_eq!(status["QueuedMcpRequests"], 0, "status: {status}");
+    assert_eq!(status["McpRequestsInFlight"], 0, "status: {status}");
     assert!(status["MaxControlLatencyMs"].is_u64(), "status: {status}");
     assert!(status["MaxForwardLatencyMs"].is_u64(), "status: {status}");
     assert!(status["DiagnosticWindowSecs"].is_u64(), "status: {status}");
+}
+
+#[test]
+fn a_slow_tool_does_not_hold_up_other_sessions() {
+    let mut env = TestEnv::new("concurrent");
+    env.extra_env.push((
+        "FAKE_MCP_SLOW_TOOL".to_string(),
+        "list_network_requests".to_string(),
+    ));
+    env.extra_env
+        .push(("FAKE_MCP_SLOW_SECS".to_string(), "3".to_string()));
+    env.start_daemon();
+    let slow_session = env.create_session();
+    let fast_session = env.create_session();
+    let mut slow_stream = env.connect();
+    bind_stream(&mut slow_stream, &slow_session);
+    let mut fast_stream = env.connect();
+    bind_stream(&mut fast_stream, &fast_session);
+    // Give both sessions their pages before timing anything.
+    tool_call(
+        &mut slow_stream,
+        1,
+        "list_console_messages",
+        serde_json::json!({}),
+    );
+    tool_call(
+        &mut fast_stream,
+        2,
+        "list_console_messages",
+        serde_json::json!({}),
+    );
+
+    let started = Instant::now();
+    let slow = thread::spawn(move || {
+        let response = tool_call(
+            &mut slow_stream,
+            3,
+            "list_network_requests",
+            serde_json::json!({}),
+        );
+        (response, started.elapsed())
+    });
+    thread::sleep(Duration::from_millis(300));
+    let fast = tool_call(
+        &mut fast_stream,
+        4,
+        "list_console_messages",
+        serde_json::json!({}),
+    );
+    let fast_elapsed = started.elapsed();
+    assert!(content_text(&fast).contains("ok page="), "fast: {fast}");
+    assert!(
+        fast_elapsed < Duration::from_secs(2),
+        "the fast call waited for the slow one: {fast_elapsed:?}"
+    );
+    let (slow, slow_elapsed) = slow.join().unwrap();
+    assert!(
+        content_text(&slow).contains("slow done page="),
+        "slow: {slow}"
+    );
+    assert!(
+        slow_elapsed >= Duration::from_secs(3),
+        "slow: {slow_elapsed:?}"
+    );
 }
 
 #[test]

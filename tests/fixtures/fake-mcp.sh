@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+# A fake DevTools endpoint may close its socket early; a write there must not kill the server.
+trap "" PIPE
 printf '%s\n' "$*" > "${HOME}/fake-mcp-args"
 page_ids="1"
 page_urls="1=about:blank"
@@ -155,6 +157,13 @@ while IFS= read -r line; do
       name=$(field_string "$line" name)
       if [ "${FAKE_MCP_HANG_TOOL:-}" = "$name" ]; then
         sleep "${FAKE_MCP_HANG_SECS:-60}"
+      fi
+      # A slow tool answers from the background, like chrome-devtools-mcp answering other pages'
+      # tools while one page is busy.
+      if [ "${FAKE_MCP_SLOW_TOOL:-}" = "$name" ]; then
+        slow_page=$(field_number "$line" pageId)
+        ( sleep "${FAKE_MCP_SLOW_SECS:-3}"; tool_response "$id" "slow done page=$slow_page" "{}" ) &
+        continue
       fi
       case "$name" in
         new_page)

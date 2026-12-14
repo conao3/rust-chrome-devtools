@@ -7,13 +7,11 @@ use crate::display::*;
 use crate::lock::*;
 use crate::router::*;
 use crate::tool_filter::*;
-use std::collections::HashMap;
 use std::env;
-use std::io::BufRead;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -178,72 +176,6 @@ fn json_method_starts_with_matches_notifications() {
         r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
         "notifications/"
     ));
-}
-
-#[test]
-fn forward_line_drops_server_notifications_from_client_stream() {
-    let input = concat!(
-        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":10000,"result":{"content":[]}}"#,
-        "\n",
-    );
-    let mut reader = std::io::BufReader::new(std::io::Cursor::new(input));
-    let mut written: Vec<u8> = Vec::new();
-    let mut next_id = 10_000;
-    let mut abandoned = HashMap::new();
-    let lines = forward_line(
-        &mut written,
-        &mut reader,
-        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"click","arguments":{}}}"#,
-        &mut next_id,
-        &mut abandoned,
-    )
-    .unwrap();
-    assert_eq!(lines.len(), 1);
-    assert!(lines[0].contains("\"id\":1"));
-}
-
-#[test]
-fn read_mcp_response_line_keeps_partial_line_across_would_block() {
-    struct ChunkedReader {
-        chunks: Vec<Vec<u8>>,
-        blocked: bool,
-    }
-    impl std::io::Read for ChunkedReader {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if !self.blocked {
-                self.blocked = true;
-                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-            }
-            self.blocked = false;
-            let Some(chunk) = self.chunks.first_mut() else {
-                return Ok(0);
-            };
-            let n = chunk.len().min(buf.len());
-            buf[..n].copy_from_slice(&chunk[..n]);
-            chunk.drain(..n);
-            if chunk.is_empty() {
-                self.chunks.remove(0);
-            }
-            Ok(n)
-        }
-    }
-    let payload = r#"{"jsonrpc":"2.0","id":42,"result":{}}"#;
-    let (head, tail) = payload.split_at(20);
-    let reader = ChunkedReader {
-        chunks: vec![head.as_bytes().to_vec(), format!("{tail}\n").into_bytes()],
-        blocked: false,
-    };
-    let mut buf_reader = std::io::BufReader::new(reader);
-    let mut written: Vec<u8> = Vec::new();
-    let line = read_mcp_response_line_until(
-        &mut written,
-        &mut buf_reader,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .unwrap();
-    assert_eq!(line, payload);
 }
 
 #[test]
@@ -984,49 +916,6 @@ fn timeout_from_env_parses_override_and_falls_back() {
 }
 
 #[test]
-fn read_mcp_response_line_answers_roots_list_inline() {
-    let input = concat!(
-        r#"{"jsonrpc":"2.0","id":9,"method":"roots/list"}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
-        "\n",
-    );
-    let mut reader = std::io::Cursor::new(input);
-    let mut written: Vec<u8> = Vec::new();
-    let line = read_mcp_response_line(&mut written, &mut reader).unwrap();
-    assert_eq!(line, r#"{"jsonrpc":"2.0","id":5,"result":{}}"#);
-    let sent = String::from_utf8(written).unwrap();
-    assert!(sent.contains("\"id\":9"));
-    assert!(sent.contains("\"roots\""));
-}
-
-#[test]
-fn read_mcp_response_line_fails_fatal_on_closed_stdout() {
-    let mut reader = std::io::Cursor::new("");
-    let mut written: Vec<u8> = Vec::new();
-    let error = read_mcp_response_line(&mut written, &mut reader).unwrap_err();
-    assert!(matches!(error, DaemonError::Fatal(_)));
-}
-
-#[test]
-fn drain_pending_mcp_response_consumes_until_pending_id() {
-    let input = concat!(
-        r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#,
-        "\n",
-        r#"{"jsonrpc":"2.0","id":8,"result":{}}"#,
-        "\n",
-    );
-    let mut reader = std::io::Cursor::new(input);
-    let mut written: Vec<u8> = Vec::new();
-    drain_pending_mcp_response(&mut written, &mut reader, 7, "junk").unwrap();
-    let mut remaining = String::new();
-    reader.read_line(&mut remaining).unwrap();
-    assert!(remaining.contains("\"id\":8"));
-}
-
-#[test]
 fn parse_status_field_extracts_named_fields() {
     let response = "daemon=ready version=0.3.1 sessions=2 mcp_port=46071";
     assert_eq!(parse_status_field(response, "version="), Some("0.3.1"));
@@ -1042,13 +931,6 @@ fn process_exists_detects_live_and_dead_processes() {
     let pid = child.id();
     child.wait().unwrap();
     assert!(!process_exists(pid));
-}
-
-#[test]
-fn drain_pending_mcp_response_skips_read_when_already_consumed() {
-    let mut reader = std::io::Cursor::new("");
-    let mut written: Vec<u8> = Vec::new();
-    drain_pending_mcp_response(&mut written, &mut reader, 7, r#"{"id":7,"result":{}}"#).unwrap();
 }
 
 #[test]

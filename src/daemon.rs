@@ -223,7 +223,7 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         })?;
     }
 
-    let mcp_runtime = start_mcp_runtime(profile)?;
+    let mcp_runtime = start_mcp_runtime(profile, 0)?;
     let runtime = DaemonRuntimeGuard::new(socket_path.clone(), pid_path.clone());
     let sessions: SharedSessions =
         Arc::new((Mutex::new(SessionRegistry::default()), Condvar::new()));
@@ -928,7 +928,7 @@ pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
     Ok(tools)
 }
 
-pub(crate) const DEFAULT_MCP_VERSION: &str = "1.8.0";
+pub(crate) const DEFAULT_MCP_VERSION: &str = "1.12.0";
 
 pub(crate) fn daemon_mcp_command(profile: &Profile) -> Command {
     let mut command = mcp_command(profile);
