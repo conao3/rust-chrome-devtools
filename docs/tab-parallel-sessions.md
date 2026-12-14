@@ -1,30 +1,20 @@
 # Tab-parallel session design
 
-## Problem
+## Goal
 
-The current daemon gives each client a session id, but MCP forwarding still has one profile-wide bind slot. This protects `take_snapshot -> click/fill` flows, but it also means one bound client blocks every other MCP client for that profile.
+Several sessions stay active on the same Chrome profile at once. Each session keeps its own tab and snapshot uid namespace, and works through that tab instead of Chrome's selected page.
 
-The next step is to let multiple sessions stay active on the same Chrome profile while each session keeps its own tab and snapshot uid namespace. The design target is concurrent agent work through session-owned tabs instead of Chrome's selected page state.
+## Chrome DevTools MCP facts
 
-## Chrome DevTools MCP 1.5.0 facts
+The daemon runs `chrome-devtools-mcp` 1.16.0 from the Nix package (`nix/chrome-devtools-mcp.nix`); the compiled server is under `out/Default/gen/src/` of the npm package.
 
-The checked package is `chrome-devtools-mcp` 1.5.0 under `~/.npm/_npx/15c61037b1978c83/node_modules/chrome-devtools-mcp/`.
+`--pageIdRouting` exposes `pageId` on page-scoped tools and routes a call by that page ID: `ToolHandler.js` resolves the page with `context.getPageById(pageId)` instead of `context.getSelectedMcpPage()`. `tools/list` shows the schema: every tool that runs on a page (`click`, `fill`, `navigate_page`, `take_snapshot`, `list_console_messages`, `evaluate_script`, ...) has a `pageId` argument. `close_page` and `select_page` also take `pageId`, as the page to act on.
 
-`build/src/bin/chrome-devtools-mcp-cli-options.js` defines `pageIdRouting`. The option description says it exposes `pageId` on page-scoped tools and routes requests by page ID.
-
-`build/src/ToolHandler.js` adds `pageId` to page-scoped tools when `pageIdRouting` is enabled. During a tool call, it resolves the target page with `context.getPageById(pageId)` instead of `context.getSelectedMcpPage()`.
-
-`build/src/tools/script.js` gives `evaluate_script` the same `pageId` path when `pageIdRouting` is enabled. That tool is defined outside `definePageTool`, so this separate path matters.
-
-`tools/list` confirms the schema change. With `--pageIdRouting`, tools such as `click`, `fill`, `navigate_page`, `take_snapshot`, `take_screenshot`, `wait_for`, `list_console_messages`, and `list_network_requests` require `pageId`.
-
-`build/src/McpContext.js` keeps one global `#selectedPage`. `newPage(background, isolatedContextName)` creates a Puppeteer page, refreshes the page snapshot, and calls `selectPage(newPage)`. `select_page` also mutates the same selected page.
-
-`McpContext.createPagesSnapshot()` assigns numeric page ids via `new McpPage(page, this.#nextPageId++)`. It also calls `page.emulateFocusedPage(true)` for every known page.
+`McpContext.js` keeps one global `#selectedPage`. `newPage(background, isolatedContextName)` creates a Puppeteer page, refreshes the page snapshot, and calls `selectPage(newPage)`. `select_page` also mutates the same selected page. MCP registers every new page target on `targetcreated` with a numeric page id.
 
 `McpPage` stores `textSnapshot` per page. `getElementByUid(uid)` looks up the uid in that page's latest snapshot. With page id routing, the page id chooses the `McpPage`, and the uid lookup stays page-local.
 
-`ToolHandler` uses one `toolMutex` for all tools. A single `chrome-devtools-mcp` process still runs one tool handler at a time even when page id routing is enabled.
+`utils/TaskRunner.js` runs every tool call on a queue chosen by the tool's `concurrency`: `page` tools on the queue of their page (calls on different pages run at the same time), `none` tools outside every queue, and every other tool on the context queue, which waits for all page queues. Calls start in arrival order, and a waiting call holds back later related calls. A cancelled call that is already running keeps its queue until it settles.
 
 ## Direction
 
@@ -82,8 +72,8 @@ For each `tools/call` request, the router looks at `params.name`:
 
 | Tool kind | Router behavior |
 |-----------|-----------------|
-| Page-scoped tool | Ensure the session has a page, insert `params.arguments.pageId=<session page id>`, translate uid fields, then forward. |
-| `evaluate_script` | Same as page-scoped tools because MCP 1.5.0 has a separate `pageId` path for it. |
+| Page-scoped tool (its `tools/list` schema has `pageId`, other than `close_page` and `select_page`) | Ensure the session has a page, insert `params.arguments.pageId=<session page id>`, translate uid fields, then forward. |
+| `evaluate_script` | Run in the daemon over CDP on the session's tab; with uid `args`, forward to MCP like a page-scoped tool. |
 | `new_page` | Open a default-context page, record the new page id for the session, and return the updated page list. |
 | `select_page` | Update the daemon's session-to-page mapping. The upstream selected page is left as diagnostic state. |
 | `list_pages` | Return page data with the daemon's session page marked as the session target. |
@@ -110,7 +100,7 @@ session uid token -> page id, snapshot epoch, raw uid
 
 When a later tool call contains uid parameters, the router translates each session uid token back to the raw uid and injects the owning page id. The translation accepts only tokens owned by the calling session and current session page.
 
-The first implementation should handle the uid-bearing fields exposed by MCP 1.5.0:
+The router translates these uid-bearing fields:
 
 - `uid`;
 - `from_uid`;
@@ -143,9 +133,7 @@ Regular client output should present the session page as the selected page so ag
 
 Multiple daemon client connections can be bound to different sessions at the same time. The session registry uses per-session ownership.
 
-The router still serializes writes to the single MCP process. MCP 1.5.0 also has a process-wide `toolMutex`, so one long-running tool call delays later tool calls. Tab parallelism gives state isolation first: sessions can stay active, hold their own page ids, and keep uid maps while preserving each session's page and uid state.
-
-A later design can split read-only calls or run multiple MCP child processes against the same Chrome profile. That requires separate proof for page ids, DevTools event collectors, trace state, and snapshot lifetimes.
+The daemon sends the requests of all sessions to the single MCP process at the same time over one multiplexed connection (`src/mcp.rs`). A gate mirrors MCP's task queues, reading each tool's queue from `nix/mcp-tool-queues.json`, so a request's timeout counts from when MCP starts it. Page tools of different sessions therefore run in parallel, and whole-browser tools wait for the running page calls, as they do inside MCP. Daemon-native tools run over CDP on the session's tab and never enter MCP's queues.
 
 ## Page lifecycle
 
@@ -153,7 +141,7 @@ A session-owned page is idle-managed with the session.
 
 - When the session expires, pages created by the daemon are closed when Chrome has another tab.
 - Pages attached from an existing tab stay open when the session expires.
-- `session close-session` closes daemon-created pages when they are idle. The daemon answers once the session is dropped and the page close is queued behind the MCP requests already queued, so the command does not wait for a long tool call of another session.
+- `session close-session` closes daemon-created pages when they are idle. The daemon answers once the session is dropped and the page close has taken its tab turn, so the command does not wait for a long tool call of another session, and tab operations requested after the answer see the page closed.
 - `daemon stop-daemon` keeps Chrome ownership behavior unchanged: stopping the daemon ends in-memory sessions and leaves Chrome cleanup to existing profile/daemon commands.
 
 The page close policy should preserve the last browser tab rule used by MCP's `close_page`: the last open page remains open.
@@ -196,13 +184,13 @@ Acceptance checks:
 
 ### Phase 3: lifecycle and fairness
 
-Implemented. Session close and expiry clean up daemon-created pages, attached pages stay open, and daemon status reports active sessions, session pages, and queued MCP requests.
+Implemented. Session close and expiry clean up daemon-created pages, attached pages stay open, and daemon status reports active sessions, session pages, and MCP requests in flight.
 
 Acceptance checks:
 
 - A daemon-created page is closed when its session expires.
 - An attached page stays open when its session expires.
-- `daemon get-daemon-status` reports active sessions, page ids, and queued MCP requests.
+- `daemon get-daemon-status` reports active sessions, page ids, and MCP requests in flight (`McpRequestsInFlight`).
 
 ## Open questions
 
