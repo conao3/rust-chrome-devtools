@@ -40,7 +40,7 @@ pub(crate) struct DisabledTools {
 
 /// Replacement for a tool, shown in the error of a disabled tool when the replacement itself is
 /// not disabled.
-const ALTERNATIVES: &[(&str, &str, &str)] = &[
+pub(crate) const ALTERNATIVES: &[(&str, &str, &str)] = &[
     (
         "take_screenshot",
         "screenshot_quiet",
@@ -60,7 +60,7 @@ const ALTERNATIVES: &[(&str, &str, &str)] = &[
     (
         "upload_file",
         "set_file_input",
-        "set_file_input {selector, filePath}",
+        "set_file_input {selector, filePaths}",
     ),
     (
         "type_text",

@@ -504,8 +504,15 @@ fn screenshot_clip(
     }
 }
 
-/// How long `screenshot_quiet` waits for `Page.captureScreenshot` to answer.
-const SCREENSHOT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long each `screenshot_quiet` attempt waits for `Page.captureScreenshot` to answer. The
+/// first attempt is short, because a newly-created background target sometimes answers only on a
+/// new connection; later attempts wait longer, because a WebGL page or a busy main thread can take
+/// seconds to render the frame the capture waits for.
+const SCREENSHOT_READ_TIMEOUTS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(20),
+    Duration::from_secs(60),
+];
 
 pub(crate) fn screenshot_quiet(
     port: u16,
@@ -526,14 +533,13 @@ pub(crate) fn screenshot_quiet(
             params["quality"] = serde_json::json!(quality.clamp(0, 100));
         }
     }
-    // Page.captureScreenshot answers after the page renders its next frame. A WebGL page or a
-    // busy main thread can take seconds per frame, and a retry would throw that wait away and
-    // start over, so one capture gets a long read timeout instead.
-    let read_timeout = SCREENSHOT_READ_TIMEOUT;
     // A newly-created background target can briefly accept CDP connections but
     // delay its first paint. Retry transport failures without activating the tab.
     let started = Instant::now();
+    let mut timed_out_attempts = 0;
     let response = loop {
+        let read_timeout =
+            SCREENSHOT_READ_TIMEOUTS[timed_out_attempts.min(SCREENSHOT_READ_TIMEOUTS.len() - 1)];
         let attempt = connect_page_client(port, target_id).and_then(|mut client| {
             client.set_read_timeout(read_timeout)?;
             let mut params = params.clone();
@@ -547,6 +553,13 @@ pub(crate) fn screenshot_quiet(
         });
         match attempt {
             Ok(response) => break response,
+            // The capture did not answer in time: retry with the next, longer timeout.
+            Err(error)
+                if error.starts_with("failed to read CDP WebSocket frame:")
+                    && timed_out_attempts + 1 < SCREENSHOT_READ_TIMEOUTS.len() =>
+            {
+                timed_out_attempts += 1;
+            }
             Err(error)
                 if started.elapsed() < Duration::from_secs(30)
                     && (error.contains("WebSocket") || error.contains("DevTools HTTP")) =>

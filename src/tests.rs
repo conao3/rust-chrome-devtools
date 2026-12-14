@@ -1530,6 +1530,15 @@ fn disabled_tool_error_names_the_replacement_only_when_it_is_enabled() {
 }
 
 #[test]
+fn disabled_tool_replacements_are_daemon_native_tools_named_in_their_usage() {
+    for (disabled, replacement, usage) in ALTERNATIVES {
+        assert!(is_native_tool(replacement), "{disabled} -> {replacement}");
+        assert!(!is_native_tool(disabled), "{disabled} is daemon-native");
+        assert!(usage.starts_with(replacement), "{usage}");
+    }
+}
+
+#[test]
 fn disabled_tools_filter_tools_list_and_report_unmatched_patterns() {
     let disabled = DisabledTools::resolve(None, Some("take_*,goto,missing"));
     let line = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"take_snapshot"},{"name":"take_screenshot"},{"name":"click"},{"name":"goto"}]}}"#;
