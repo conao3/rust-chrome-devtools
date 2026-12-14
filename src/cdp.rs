@@ -504,6 +504,9 @@ fn screenshot_clip(
     }
 }
 
+/// How long `screenshot_quiet` waits for `Page.captureScreenshot` to answer.
+const SCREENSHOT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 pub(crate) fn screenshot_quiet(
     port: u16,
     target_id: &str,
@@ -523,12 +526,10 @@ pub(crate) fn screenshot_quiet(
             params["quality"] = serde_json::json!(quality.clamp(0, 100));
         }
     }
-    // A full page or a tall element takes longer to render than the viewport.
-    let read_timeout = if area == ScreenshotArea::Viewport {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_secs(60)
-    };
+    // Page.captureScreenshot answers after the page renders its next frame. A WebGL page or a
+    // busy main thread can take seconds per frame, and a retry would throw that wait away and
+    // start over, so one capture gets a long read timeout instead.
+    let read_timeout = SCREENSHOT_READ_TIMEOUT;
     // A newly-created background target can briefly accept CDP connections but
     // delay its first paint. Retry transport failures without activating the tab.
     let started = Instant::now();
