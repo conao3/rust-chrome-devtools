@@ -28,6 +28,8 @@ pub(crate) const DEFAULT_DISABLED_TOOLS: &[&str] = &[
     "screencast_*",
     "wait_for",
     "resize_page",
+    "open_devtools",
+    "reveal_in_devtools",
 ];
 
 /// Where the effective list came from.
@@ -76,6 +78,16 @@ pub(crate) const ALTERNATIVES: &[(&str, &str, &str)] = &[
         "click",
         "click_selector",
         "click_selector {selector} or click_at {x, y}",
+    ),
+    (
+        "open_devtools",
+        "evaluate_script",
+        "evaluate_script, take_snapshot, list_console_messages or list_network_requests on the session's tab",
+    ),
+    (
+        "reveal_in_devtools",
+        "evaluate_script",
+        "evaluate_script, take_snapshot, list_console_messages or list_network_requests on the session's tab",
     ),
     ("close_page", "close_page_quiet", "close_page_quiet"),
     (

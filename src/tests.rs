@@ -1390,6 +1390,8 @@ fn disabled_tools_env_overrides_config_and_config_overrides_default() {
         "screencast_stop",
         "wait_for",
         "resize_page",
+        "open_devtools",
+        "reveal_in_devtools",
     ] {
         assert!(default.is_disabled(tool), "{tool}");
     }

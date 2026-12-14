@@ -4246,7 +4246,7 @@ fn take_screenshot_is_disabled_by_default_and_points_to_screenshot_quiet() {
     );
     assert!(
         stderr.contains(
-            "warning: disabled_tools entries match no tool: take_screenshot,lighthouse_audit,take_heapsnapshot,performance_*,screencast_*,wait_for,resize_page"
+            "warning: disabled_tools entries match no tool: take_screenshot,lighthouse_audit,take_heapsnapshot,performance_*,screencast_*,wait_for,resize_page,open_devtools,reveal_in_devtools"
         ),
         "{stderr}"
     );
@@ -4261,7 +4261,9 @@ fn take_screenshot_is_disabled_by_default_and_points_to_screenshot_quiet() {
             "performance_*",
             "screencast_*",
             "wait_for",
-            "resize_page"
+            "resize_page",
+            "open_devtools",
+            "reveal_in_devtools"
         ])
     );
     assert_eq!(status["DisabledToolsSource"], "default");

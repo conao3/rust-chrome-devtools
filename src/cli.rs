@@ -16,7 +16,7 @@ Profiles are read from ~/.config/chrome-devtools/config.toml (created with a def
 The per-profile daemon assigns each session its own tab and injects pageId for page-scoped MCP tools.
 Different sessions may run concurrently; a second bind on the same session id is rejected.
 Tools in a profile's disabled_tools (default: take_screenshot, lighthouse_audit, take_heapsnapshot,
-performance_*, screencast_*, wait_for, resize_page; config key or CHROME_DEVTOOLS_DISABLED_TOOLS in the
+performance_*, screencast_*, wait_for, resize_page, open_devtools, reveal_in_devtools; config key or CHROME_DEVTOOLS_DISABLED_TOOLS in the
 daemon's environment) are hidden from tools/list, and a call of one fails with the replacement to use
 (take_screenshot -> screenshot_quiet, wait_for -> wait_for_js). daemon get-daemon-status shows the list as
 DisabledTools. Page tools of different sessions run concurrently in chrome-devtools-mcp; whole-browser
