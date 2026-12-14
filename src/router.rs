@@ -546,22 +546,27 @@ impl SessionRegistry {
 fn session_in_use_message(session: &SessionState) -> String {
     let holder = session
         .owner_pid
-        .map(|pid| {
-            if crate::lock::process_exists(pid) {
-                format!("pid {pid}")
-            } else {
-                // The client is gone, but the session stays bound until MCP answers the request
-                // it sent, so nothing else works on the tab meanwhile.
-                format!("pid {pid}, which has exited; its last MCP request is still running")
-            }
-        })
+        .map(|pid| format!("pid {pid}"))
         .unwrap_or_else(|| "an unknown client".to_string());
     let held = session
         .owned_since
         .and_then(|since| SystemTime::now().duration_since(since).ok())
         .map(|elapsed| format!(" for {}s", elapsed.as_secs()))
         .unwrap_or_default();
-    format!("session in use: {} (held by {holder}{held})", session.id)
+    // A client that died mid-request keeps the session bound until MCP answers that request, so
+    // nothing else works on the tab meanwhile.
+    let exited = if session
+        .owner_pid
+        .is_some_and(|pid| !crate::lock::process_exists(pid))
+    {
+        "; that client has exited and its last MCP request is still running"
+    } else {
+        ""
+    };
+    format!(
+        "session in use: {} (held by {holder}{held}{exited})",
+        session.id
+    )
 }
 
 fn page_cleanup_for_session(session: SessionState) -> Option<PageCleanup> {
