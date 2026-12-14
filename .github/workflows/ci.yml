@@ -15,10 +15,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v6.1.0
         with:
           path: |
