@@ -695,8 +695,9 @@ fn daemon_page_cleanups(sessions: &SharedSessions) -> Vec<PageCleanup> {
         .unwrap_or_default()
 }
 
-/// Tab creation, selection, listing and closing compare the tab list before and after an MCP
-/// call, so they take turns, in the order they asked. A turn can be taken without waiting
+/// Tab creation through `new_page`, selection, listing and closing compare the tab list before and
+/// after an MCP call, so they take turns, in the order they asked. A session tab opened over CDP
+/// knows its target id and takes no turn; a diff that then finds two new tabs falls back to pinning. A turn can be taken without waiting
 /// (`take_tab_turn`) and waited for later, which lets `close-session` keep its place ahead of the
 /// tab operations requested after it answers. Wait for a turn only after the MCP connection was
 /// taken from the runtime.
