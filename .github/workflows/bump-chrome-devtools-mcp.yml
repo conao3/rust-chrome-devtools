@@ -36,10 +36,16 @@ jobs:
         if: steps.check.outputs.current != steps.check.outputs.latest
         run: |
           latest='${{ steps.check.outputs.latest }}'
-          hash=$(nix store prefetch-file --unpack --hash-type sha256 --json \
-            "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-${latest}.tgz" | jq -r .hash)
+          prefetch=$(nix store prefetch-file --unpack --hash-type sha256 --json \
+            "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-${latest}.tgz")
+          hash=$(jq -r .hash <<<"$prefetch")
+          package=$(jq -r .storePath <<<"$prefetch")
           sed -i "s|^  version = \".*\";$|  version = \"$latest\";|" nix/chrome-devtools-mcp.nix
           sed -i "s|hash = \"sha256-[^\"]*\";|hash = \"$hash\";|" nix/chrome-devtools-mcp.nix
+          sed -i "s|^pub(crate) const DEFAULT_MCP_VERSION: &str = \".*\";$|pub(crate) const DEFAULT_MCP_VERSION: \&str = \"$latest\";|" src/daemon.rs
+          sed -i "s|pinned to [0-9][0-9.]* (the Nix package|pinned to $latest (the Nix package|" SKILL.md
+          # The daemon mirrors each tool's queue from this file; the Nix build checks it.
+          nix shell nixpkgs#nodejs --command node nix/mcp-tool-queues.mjs "$package" > nix/mcp-tool-queues.json
 
       - name: Build updated packages
         if: steps.check.outputs.current != steps.check.outputs.latest
@@ -54,6 +60,9 @@ jobs:
           commit-message: "chrome-devtools-mcp: ${{ steps.check.outputs.current }} -> ${{ steps.check.outputs.latest }}"
           body: |
             Automated pin bump for chrome-devtools-mcp.
+
+            - Review the diff of `nix/mcp-tool-queues.json`: the daemon starts each tool call by these queues.
+            - A failed build usually means a `postPatch` anchor moved in the new package (`nix/chrome-devtools-mcp.nix`).
 
             - upstream: https://github.com/ChromeDevTools/chrome-devtools-mcp/releases
             - Both the MCP package and wrapped chrome-devtools package build successfully.

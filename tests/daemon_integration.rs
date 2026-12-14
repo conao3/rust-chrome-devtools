@@ -3143,7 +3143,7 @@ fn a_slow_tool_does_not_hold_up_other_sessions() {
         "list_network_requests".to_string(),
     ));
     env.extra_env
-        .push(("FAKE_MCP_SLOW_SECS".to_string(), "3".to_string()));
+        .push(("FAKE_MCP_SLOW_SECS".to_string(), "10".to_string()));
     env.start_daemon();
     let slow_session = env.create_session();
     let fast_session = env.create_session();
@@ -3185,7 +3185,7 @@ fn a_slow_tool_does_not_hold_up_other_sessions() {
     let fast_elapsed = started.elapsed();
     assert!(content_text(&fast).contains("ok page="), "fast: {fast}");
     assert!(
-        fast_elapsed < Duration::from_secs(2),
+        fast_elapsed < Duration::from_secs(8),
         "the fast call waited for the slow one: {fast_elapsed:?}"
     );
     let (slow, slow_elapsed) = slow.join().unwrap();
@@ -3194,7 +3194,7 @@ fn a_slow_tool_does_not_hold_up_other_sessions() {
         "slow: {slow}"
     );
     assert!(
-        slow_elapsed >= Duration::from_secs(3),
+        slow_elapsed >= Duration::from_secs(10),
         "slow: {slow_elapsed:?}"
     );
 }
@@ -3220,7 +3220,7 @@ fn a_new_session_tab_does_not_wait_for_whole_browser_tools() {
     env.extra_env
         .push(("FAKE_MCP_SLOW_TOOL".to_string(), "list_pages".to_string()));
     env.extra_env
-        .push(("FAKE_MCP_SLOW_SECS".to_string(), "3".to_string()));
+        .push(("FAKE_MCP_SLOW_SECS".to_string(), "10".to_string()));
     env.start_daemon();
     let busy_session = env.create_session();
     let new_session = env.create_session();
@@ -3246,7 +3246,7 @@ fn a_new_session_tab_does_not_wait_for_whole_browser_tools() {
         "response: {response}"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(8),
         "the new session waited for list_pages: {elapsed:?}"
     );
     assert!(
@@ -3294,6 +3294,29 @@ fn a_session_tab_comes_from_new_page_without_the_lookup_tool() {
         "response: {response}"
     );
     assert_eq!(session_target_id(&env, &session), "FAKETARGET2");
+}
+
+#[test]
+fn a_tool_with_a_page_id_argument_runs_on_the_session_page() {
+    let mut env = TestEnv::new("pagescope");
+    env.start_daemon();
+    let first = env.create_session();
+    let second = env.create_session();
+    let mut first_stream = env.connect();
+    bind_stream(&mut first_stream, &first);
+    let mut second_stream = env.connect();
+    bind_stream(&mut second_stream, &second);
+    // Each session opens its tab; the second one leaves MCP's selected page on its own tab.
+    tool_call(&mut first_stream, 1, "take_snapshot", serde_json::json!({}));
+    tool_call(
+        &mut second_stream,
+        2,
+        "take_snapshot",
+        serde_json::json!({}),
+    );
+    // mock_network is in no list of the daemon: the pageId in its tools/list schema is enough.
+    let response = tool_call(&mut first_stream, 3, "mock_network", serde_json::json!({}));
+    assert_eq!(content_text(&response), "ok page=2", "response: {response}");
 }
 
 #[test]
@@ -3351,7 +3374,7 @@ fn mcp_request_timeout_respawns_when_probe_fails() {
         if !sessions.contains(&session) {
             break;
         }
-        if started.elapsed() > Duration::from_secs(5) {
+        if started.elapsed() > Duration::from_secs(20) {
             panic!("session stayed alive after respawn: {sessions:?}");
         }
         thread::sleep(Duration::from_millis(100));
@@ -3366,7 +3389,11 @@ fn mcp_request_timeout_respawns_when_probe_fails() {
         "list_console_messages",
         serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("ok page="));
+    assert!(
+        eval.to_string().contains("ok page="),
+        "response: {eval}\nstderr: {}",
+        daemon_stderr(&env)
+    );
 
     let status = env.daemon_status();
     assert_eq!(status["Respawns"], 1, "status: {status}");

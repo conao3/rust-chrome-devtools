@@ -30,40 +30,48 @@ use std::time::Duration;
 pub(crate) const TIMEOUT_MESSAGE: &str = "MCP request timed out";
 pub(crate) const CLOSED_MESSAGE: &str = "chrome-devtools-mcp closed stdout before responding";
 
-/// Tools chrome-devtools-mcp 1.12 declares with `concurrency: 'page'`.
-const PAGE_QUEUE_TOOLS: &[&str] = &[
-    "click",
-    "click_at",
-    "drag",
-    "execute_3p_developer_tool",
-    "execute_webmcp_tool",
-    "fill",
-    "fill_form",
-    "get_console_message",
-    "get_css_styles",
-    "get_network_request",
-    "get_tab_id",
-    "handle_dialog",
-    "hover",
-    "list_3p_developer_tools",
-    "list_console_messages",
-    "list_network_requests",
-    "list_webmcp_tools",
-    "navigate_page",
-    "press_key",
-    "take_screenshot",
-    "take_snapshot",
-    "type_text",
-    "upload_file",
-    "wait_for",
-];
-
 /// Tool the nix build of chrome-devtools-mcp adds: the page id MCP gave the tab with a CDP target
 /// id. It reads MCP's page registry outside every queue.
 pub(crate) const PAGE_ID_FOR_TARGET: &str = "page_id_for_target";
 
-/// Tools that run outside every queue (`concurrency: 'none'`).
-const UNQUEUED_TOOLS: &[&str] = &["get_devtools_comments", PAGE_ID_FOR_TARGET];
+/// The queue of each chrome-devtools-mcp tool, generated from the pinned package by
+/// `nix/mcp-tool-queues.mjs`. The Nix build of chrome-devtools-mcp fails when the file does not
+/// match the package.
+const TOOL_QUEUES_JSON: &str = include_str!("../nix/mcp-tool-queues.json");
+
+struct ToolQueues {
+    /// Tools declared with `concurrency: 'page'`.
+    page: Vec<String>,
+    /// Tools declared with `concurrency: 'none'`.
+    none: Vec<String>,
+}
+
+fn tool_queues() -> &'static ToolQueues {
+    static QUEUES: OnceLock<ToolQueues> = OnceLock::new();
+    QUEUES.get_or_init(|| {
+        let value: serde_json::Value =
+            serde_json::from_str(TOOL_QUEUES_JSON).expect("nix/mcp-tool-queues.json is JSON");
+        let names = |key: &str| -> Vec<String> {
+            value[key]
+                .as_array()
+                .unwrap_or_else(|| panic!("nix/mcp-tool-queues.json has no {key} list"))
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        };
+        ToolQueues {
+            page: names("page"),
+            none: names("none"),
+        }
+    })
+}
+
+/// A tool from chrome-devtools-mcp's `tools/list`.
+pub(crate) struct ToolInfo {
+    pub(crate) name: String,
+    /// Whether the input schema has a `pageId` property.
+    pub(crate) takes_page_id: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Queue {
@@ -81,11 +89,11 @@ pub(crate) fn queue_for(request: &serde_json::Value) -> Queue {
         .pointer("/params/name")
         .and_then(|name| name.as_str())
         .unwrap_or("");
-    if UNQUEUED_TOOLS.contains(&name) {
+    let queues = tool_queues();
+    let listed = |names: &[String]| names.iter().any(|listed| listed == name);
+    if name == PAGE_ID_FOR_TARGET || listed(&queues.none) {
         Queue::None
-    } else if PAGE_QUEUE_TOOLS.contains(&name)
-        && request.pointer("/params/arguments/pageId").is_some()
-    {
+    } else if listed(&queues.page) && request.pointer("/params/arguments/pageId").is_some() {
         // Without a pageId, chrome-devtools-mcp runs a page tool on its context queue.
         Queue::Page
     } else {
@@ -161,7 +169,7 @@ pub(crate) struct McpConnection {
     closed: AtomicBool,
     generation: u64,
     gate: Arc<Gate>,
-    tool_names: OnceLock<Vec<String>>,
+    tools: OnceLock<Vec<ToolInfo>>,
 }
 
 impl McpConnection {
@@ -178,7 +186,7 @@ impl McpConnection {
             closed: AtomicBool::new(false),
             generation,
             gate: Arc::default(),
-            tool_names: OnceLock::new(),
+            tools: OnceLock::new(),
         });
         let for_reader = Arc::clone(&connection);
         thread::spawn(move || for_reader.read_loop(reader));
@@ -193,27 +201,34 @@ impl McpConnection {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Whether this MCP process offers `tool`. The tool list is read once per process; a failed
-    /// read is retried on the next call.
-    pub(crate) fn has_tool(&self, tool: &str, timeout: Duration) -> Result<bool, String> {
-        if let Some(names) = self.tool_names.get() {
-            return Ok(names.iter().any(|name| name == tool));
+    /// The tools this MCP process offers. The list is read once per process; a failed read is
+    /// retried on the next call.
+    pub(crate) fn tools(&self, timeout: Duration) -> Result<&[ToolInfo], String> {
+        if let Some(tools) = self.tools.get() {
+            return Ok(tools);
         }
         let response = self.call(
             serde_json::json!({"jsonrpc": "2.0", "method": "tools/list", "params": {}}),
             timeout,
         )?;
-        let tools = response
+        let listed = response
             .pointer("/result/tools")
             .and_then(|tools| tools.as_array())
             .ok_or_else(|| format!("unexpected tools/list response: {response}"))?;
-        let names = tools
+        let tools = listed
             .iter()
-            .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let names = self.tool_names.get_or_init(|| names);
-        Ok(names.iter().any(|name| name == tool))
+            .filter_map(|tool| {
+                Some(ToolInfo {
+                    name: tool.get("name")?.as_str()?.to_string(),
+                    takes_page_id: tool.pointer("/inputSchema/properties/pageId").is_some(),
+                })
+            })
+            .collect();
+        Ok(self.tools.get_or_init(|| tools))
+    }
+
+    pub(crate) fn has_tool(&self, tool: &str, timeout: Duration) -> Result<bool, String> {
+        Ok(self.tools(timeout)?.iter().any(|info| info.name == tool))
     }
 
     fn read_loop(&self, mut reader: Box<dyn BufRead + Send>) {
@@ -462,6 +477,14 @@ mod tests {
         );
         assert_eq!(
             call(PAGE_ID_FOR_TARGET, serde_json::json!({"targetId": "T"})),
+            Queue::None
+        );
+        assert_eq!(
+            call("mock_network", serde_json::json!({"pageId": 2})),
+            Queue::Page
+        );
+        assert_eq!(
+            call("get_heapsnapshot_summary", serde_json::json!({})),
             Queue::None
         );
     }

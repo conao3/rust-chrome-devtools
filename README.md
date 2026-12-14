@@ -61,7 +61,7 @@ npx skills add ./rust-chrome-devtools
 - The daemon rewrites client JSON-RPC ids internally and restores the original id in responses, including string ids.
 - The daemon sends the requests of all sessions to MCP at the same time; see Concurrency.
 - `mcp forward-direct-requests` and `mcp list-direct-tools` remain available as a fallback and take a per-profile lock under `~/.cache/chrome-devtools/locks`.
-- `mcp forward-requests` and `mcp run-batch` require an explicit `--session-id <id>` minted by `session create-session`. Sessions live in-memory on the daemon and expire after 2 hours of inactivity (24 hours for a session that owns no tab); an `unknown session` error says whether the session was reaped, closed, dropped by an MCP respawn, or never existed on this daemon. Concurrent agents must mint and use their own session ids; the daemon assigns each session to a page and injects `pageId` for page-scoped tools.
+- `mcp forward-requests` and `mcp run-batch` require an explicit `--session-id <id>` minted by `session create-session`. Sessions live in-memory on the daemon and expire after 2 hours of inactivity (24 hours for a session that owns no tab); an `unknown session` error says whether the session was reaped, closed, dropped by an MCP respawn, or never existed on this daemon. Concurrent agents must mint and use their own session ids; the daemon assigns each session to a page and injects `pageId` for page-scoped tools: the tools whose schema in chrome-devtools-mcp's `tools/list` has a `pageId` argument, other than `close_page` and `select_page`.
 
 ## Configuration
 
@@ -97,17 +97,17 @@ Environment overrides:
 - `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`: request timeout for heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`). Default: `300`.
 - `CHROME_DEVTOOLS_DISABLED_TOOLS`: replaces the profile's `disabled_tools` in the daemon, in the same syntax. Set but empty, it disables nothing. The daemon reads it from its own environment, so it applies only to a daemon started with it (`daemon start-daemon`, or the first command that starts the daemon); setting it on a client of a running daemon has no effect.
 
-Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size — pages with 100k+ nodes can take minutes. Timing out early does not help: chrome-devtools-mcp does not abort a cancelled tool call, so the call keeps its place in MCP's queues until it finishes (see Concurrency). That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
+Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size — pages with 100k+ nodes can take minutes. Timing out early does not help: a running tool call keeps its place in MCP's queues until it finishes, even when cancelled, so the daemon lets it finish (see Concurrency). That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
 
 ## Concurrency
 
-chrome-devtools-mcp 1.12 runs each tool call on a queue:
+chrome-devtools-mcp runs each tool call on a queue:
 
-- Page tools (`take_snapshot`, `click`, `fill`, `fill_form`, `hover`, `drag`, `type_text`, `press_key`, `upload_file`, `navigate_page`, `handle_dialog`, `list_console_messages`, `list_network_requests`, `take_screenshot`, `wait_for` and their `get_*` siblings) run on the queue of their page. Calls on different pages run at the same time; calls on one page run one after another.
+- Page tools (`take_snapshot`, `click`, `fill`, `fill_form`, `hover`, `drag`, `type_text`, `press_key`, `upload_file`, `navigate_page`, `handle_dialog`, `list_console_messages`, `list_network_requests`, `take_screenshot`, `wait_for`, `mock_network`, `set_logpoints` and their `get_*` siblings) run on the queue of their page. Calls on different pages run at the same time; calls on one page run one after another.
 - Every other tool (`new_page`, `list_pages`, `select_page`, `close_page`, `emulate`, `resize_page`, `evaluate_script`, `lighthouse_audit`, `take_heapsnapshot`, `performance_*`, `screencast_*`) is a whole-browser call. It starts when every running page call has finished, and runs alone.
 - Calls start in the order they arrive. A whole-browser call that is waiting holds back every call that arrives after it, on every page.
 
-The daemon sends the requests of all sessions to MCP at the same time, so page tools of different sessions run in parallel. It mirrors MCP's queues to decide when a request starts, and a request's timeout (`CHROME_DEVTOOLS_MCP_REQUEST_TIMEOUT_SECS`, or the heavy-tool timeout) counts from that moment: time spent waiting behind another session's call does not count against it. A request that times out keeps its place until MCP answers it, because MCP keeps running it.
+The daemon sends the requests of all sessions to MCP at the same time, so page tools of different sessions run in parallel. It mirrors MCP's queues to decide when a request starts (the queue of each tool is in `nix/mcp-tool-queues.json`, which `nix/mcp-tool-queues.mjs` generates from the pinned package and the Nix build checks), and a request's timeout (`CHROME_DEVTOOLS_MCP_REQUEST_TIMEOUT_SECS`, or the heavy-tool timeout) counts from that moment: time spent waiting behind another session's call does not count against it. A request that times out keeps its place until MCP answers it, because MCP keeps running it.
 
 A session's tab is opened when the session makes its first call. The daemon opens it in the background over CDP (`Target.createTarget`) and asks MCP for its page id with `page_id_for_target`, a tool the Nix package of chrome-devtools-mcp adds. That tool reads MCP's page list outside every queue, so a new session does not wait for other sessions' calls. The daemon uses the tool for itself: it is not in `tools/list`, and a client call of it fails. With a chrome-devtools-mcp that lacks the tool (the npm package that `npx` runs), the daemon opens the tab with `new_page`, a whole-browser call.
 

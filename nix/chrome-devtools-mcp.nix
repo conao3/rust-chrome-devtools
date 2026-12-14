@@ -6,15 +6,19 @@
   nodejs,
 }:
 
+let
+  # Where the npm package keeps the compiled server.
+  srcDir = "out/Default/gen/src";
+in
 stdenvNoCC.mkDerivation rec {
   pname = "chrome-devtools-mcp";
-  version = "1.12.0";
+  version = "1.16.0";
 
   src = fetchzip {
     name = "${pname}-${version}.tgz";
     url = "https://registry.npmjs.org/${pname}/-/${pname}-${version}.tgz";
     extension = "tar.gz";
-    hash = "sha256-Ignut/iWDRCSZ97YoJMVJC6fINVXDgMi3uSDdHlYAsY=";
+    hash = "sha256-VeFe66iwIRPcJLBoTnj6T2Mj4oBHZ/FQT1rMqb4QeYE=";
   };
 
   nativeBuildInputs = [ makeWrapper ];
@@ -33,12 +37,12 @@ stdenvNoCC.mkDerivation rec {
   # the tab, as new_page does. It connects MCP to the browser first, like any
   # browser tool, so the registry includes tabs opened before the connection.
   postPatch = ''
-    substituteInPlace build/src/BrowserManager.js \
+    substituteInPlace ${srcDir}/BrowserManager.js \
       --replace-fail 'const connectOptions = {' \
         'const connectOptions = {
         protocolTimeout: Number(process.env.CHROME_DEVTOOLS_MCP_PROTOCOL_TIMEOUT_MS ?? 300000),'
-    printf '\n' >> build/src/tools/pages.js
-    cat >> build/src/tools/pages.js <<'EOF'
+    printf '\n' >> ${srcDir}/tools/pages.js
+    cat >> ${srcDir}/tools/pages.js <<'EOF'
     export const pageIdForTarget = defineBrowserlessTool(() => ({
         name: 'page_id_for_target',
         description: 'Get the page ID of the tab with the given CDP target ID.',
@@ -64,7 +68,7 @@ stdenvNoCC.mkDerivation rec {
         },
     }));
     EOF
-    substituteInPlace build/src/tools/pages.js \
+    substituteInPlace ${srcDir}/tools/pages.js \
       --replace-fail 'import { CLOSE_PAGE_ERROR, definePageTool, defineTool, timeoutSchema, }' \
         'import { CLOSE_PAGE_ERROR, defineBrowserlessTool, definePageTool, defineTool, timeoutSchema, }'
   '';
@@ -74,7 +78,7 @@ stdenvNoCC.mkDerivation rec {
     mkdir -p $out/lib/${pname}
     cp -r . $out/lib/${pname}
     makeWrapper ${nodejs}/bin/node $out/bin/${pname} \
-      --add-flags $out/lib/${pname}/build/src/bin/chrome-devtools-mcp.js
+      --add-flags $out/lib/${pname}/${srcDir}/bin/chrome-devtools-mcp.js
     runHook postInstall
   '';
 
@@ -82,7 +86,10 @@ stdenvNoCC.mkDerivation rec {
   installCheckPhase = ''
     runHook preInstallCheck
     $out/bin/${pname} --version | grep -F ${version}
-    grep -F "name: 'page_id_for_target'" $out/lib/${pname}/build/src/tools/pages.js
+    grep -F "name: 'page_id_for_target'" $out/lib/${pname}/${srcDir}/tools/pages.js
+    # The daemon mirrors the tool queues from this file (src/mcp.rs).
+    ${nodejs}/bin/node ${./mcp-tool-queues.mjs} $out/lib/${pname} > queues.json
+    diff -u ${./mcp-tool-queues.json} queues.json
     runHook postInstallCheck
   '';
 

@@ -1139,42 +1139,21 @@ fn wait_close_pages(response_rx: mpsc::Receiver<Result<(), String>>) -> Result<(
     Ok(())
 }
 
-pub(crate) const PAGE_SCOPED_TOOLS: &[&str] = &[
-    "click",
-    "drag",
-    "emulate",
-    "evaluate_script",
-    "execute_3p_developer_tool",
-    "execute_webmcp_tool",
-    "fill",
-    "fill_form",
-    "get_console_message",
-    "get_css_styles",
-    "get_network_request",
-    "get_tab_id",
-    "handle_dialog",
-    "hover",
-    "lighthouse_audit",
-    "list_3p_developer_tools",
-    "list_console_messages",
-    "list_network_requests",
-    "list_webmcp_tools",
-    "navigate_page",
-    "performance_analyze_insight",
-    "performance_start_trace",
-    "performance_stop_trace",
-    "press_key",
-    "resize_page",
-    "take_heapsnapshot",
-    "take_screenshot",
-    "take_snapshot",
-    "type_text",
-    "upload_file",
-    "wait_for",
-];
+/// Tools whose `pageId` argument names the page to act on, not the page to run on.
+const PAGE_ID_ARGUMENT_TOOLS: &[&str] = &["close_page", "select_page"];
 
-pub(crate) fn is_page_scoped_tool(name: &str) -> bool {
-    PAGE_SCOPED_TOOLS.contains(&name)
+/// Whether a tool runs on the session's page. chrome-devtools-mcp started with `--pageIdRouting`
+/// gives every tool that runs on a page a `pageId` argument, and the daemon fills it in.
+fn runs_on_session_page(name: &str, takes_page_id: bool) -> bool {
+    takes_page_id && !PAGE_ID_ARGUMENT_TOOLS.contains(&name)
+}
+
+fn page_scoped_tool(mcp: &McpConnection, name: &str) -> Result<bool, String> {
+    Ok(mcp
+        .tools(mcp_probe_timeout())
+        .map_err(|error| format!("could not read the MCP tool list: {error}"))?
+        .iter()
+        .any(|tool| tool.name == name && runs_on_session_page(name, tool.takes_page_id)))
 }
 
 fn forward_line(mcp: &McpConnection, line: &str) -> Result<Vec<String>, String> {
@@ -1484,6 +1463,10 @@ fn open_session_tab(mcp: &McpConnection, port: u16) -> Option<(u64, String)> {
 /// How long a tab opened over CDP may take to show up in MCP's page registry.
 const PAGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long one `page_id_for_target` call may take. The lookup only reads MCP's page registry,
+/// after MCP has connected to the browser.
+const PAGE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum PageLookup {
     /// MCP has not registered the tab yet.
     NotYet(String),
@@ -1491,17 +1474,18 @@ enum PageLookup {
 }
 
 fn page_id_for_target(mcp: &McpConnection, target_id: &str) -> Result<u64, PageLookup> {
-    let response = mcp_call(
-        mcp,
-        serde_json::json!({
-            "method": "tools/call",
-            "params": {
-                "name": mcp::PAGE_ID_FOR_TARGET,
-                "arguments": { "targetId": target_id }
-            }
-        }),
-    )
-    .map_err(PageLookup::Failed)?;
+    let response = mcp
+        .call(
+            serde_json::json!({
+                "method": "tools/call",
+                "params": {
+                    "name": mcp::PAGE_ID_FOR_TARGET,
+                    "arguments": { "targetId": target_id }
+                }
+            }),
+            PAGE_LOOKUP_TIMEOUT,
+        )
+        .map_err(PageLookup::Failed)?;
     let text = response
         .pointer("/result/content")
         .and_then(|content| content.as_array())
@@ -2472,7 +2456,8 @@ fn strip_page_id_schema(line: &str) -> String {
             .and_then(|name| name.as_str())
             .unwrap_or("")
             .to_string();
-        if !is_page_scoped_tool(&name) {
+        let takes_page_id = tool.pointer("/inputSchema/properties/pageId").is_some();
+        if !runs_on_session_page(&name, takes_page_id) {
             continue;
         }
         let Some(schema) = tool.get_mut("inputSchema").and_then(|s| s.as_object_mut()) else {
@@ -3012,6 +2997,7 @@ fn route_request(
         .and_then(|name| name.as_str())
         .unwrap_or("")
         .to_string();
+    let page_scoped = page_scoped_tool(mcp, &name)?;
     match name.as_str() {
         "new_page" => route_new_page(mcp, profile, sessions, session_id, value),
         "list_pages" => {
@@ -3042,7 +3028,8 @@ fn route_request(
             try_native_tool(profile, sessions, Some(session_id), line)
                 .ok_or_else(|| format!("failed to route native tool: {other}"))
         }
-        other if is_page_scoped_tool(other) => {
+        _ if page_scoped => {
+            let other = name.as_str();
             // Dropping the log writes the start and end lines that are still missing, so every
             // upload_file request gets both, whichever path returns.
             let mut upload_log =
