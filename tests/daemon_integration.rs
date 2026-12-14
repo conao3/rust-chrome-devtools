@@ -834,7 +834,9 @@ fn tool_call(
 }
 
 fn content_text(response: &serde_json::Value) -> &str {
-    response["result"]["content"][0]["text"].as_str().unwrap()
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("response has no text content: {response}"))
 }
 
 fn uid_token(response: &serde_json::Value) -> String {
@@ -1283,21 +1285,17 @@ fn multiple_sessions_can_bind_at_the_same_time() {
     let first_response = tool_call(
         &mut first_stream,
         10,
-        "evaluate_script",
-        serde_json::json!({
-            "function": "() => location.href"
-        }),
+        "list_console_messages",
+        serde_json::json!({}),
     );
     let second_response = tool_call(
         &mut second_stream,
         11,
-        "evaluate_script",
-        serde_json::json!({
-            "function": "() => location.href"
-        }),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&first_response).contains("evaluated page="));
-    assert!(content_text(&second_response).contains("evaluated page="));
+    assert!(content_text(&first_response).contains("ok page="));
+    assert!(content_text(&second_response).contains("ok page="));
 }
 
 #[test]
@@ -3130,10 +3128,10 @@ fn mcp_request_timeout_keeps_session_when_probe_succeeds() {
     let eval = tool_call(
         &mut stream,
         146,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="));
+    assert!(content_text(&eval).contains("ok page="));
 
     let status = env.wait_status_field_at_least("MaxForwardLatencyMs", 1000);
     assert_eq!(status["Respawns"], 0, "status: {status}");
@@ -3174,10 +3172,10 @@ fn mcp_request_timeout_respawns_when_probe_fails() {
     let eval = tool_call(
         &mut next_stream,
         151,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="));
+    assert!(content_text(&eval).contains("ok page="));
 
     let status = env.daemon_status();
     assert_eq!(status["Respawns"], 1, "status: {status}");
@@ -3195,8 +3193,8 @@ fn devtools_port_change_respawns_mcp_and_drops_sessions() {
     let response = tool_call(
         &mut stream,
         160,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
     let message = response["error"]["message"].as_str().unwrap();
     assert!(
@@ -3211,10 +3209,10 @@ fn devtools_port_change_respawns_mcp_and_drops_sessions() {
     let eval = tool_call(
         &mut next_stream,
         161,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="));
+    assert!(content_text(&eval).contains("ok page="));
 
     let status = env.daemon_status();
     assert_eq!(status["ChromePort"], new_port, "status: {status}");
@@ -3240,8 +3238,8 @@ fn respawn_closes_daemon_created_pages() {
     let response = tool_call(
         &mut stream,
         166,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
     let message = response["error"]["message"].as_str().unwrap();
     assert!(
@@ -3678,10 +3676,10 @@ fn chrome_runs_in_an_on_demand_sellaite_desktop_by_default() {
     let eval = tool_call(
         &mut stream,
         900,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    assert!(content_text(&eval).contains("ok page="), "{eval}");
     drop(stream);
 
     let (ok, output) = env.run_cli(&["profile", "stop-profile", "--profile", "default", "--force"]);
@@ -3752,10 +3750,10 @@ fn host_display_chrome_is_reused_and_sellaite_comes_back_after_it_closes() {
     let eval = tool_call(
         &mut stream,
         910,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    assert!(content_text(&eval).contains("ok page="), "{eval}");
     drop(stream);
     env.close_session(&session);
     assert_eq!(launches.launches(), 1);
@@ -3771,10 +3769,10 @@ fn host_display_chrome_is_reused_and_sellaite_comes_back_after_it_closes() {
     let eval = tool_call(
         &mut stream,
         911,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    assert!(content_text(&eval).contains("ok page="), "{eval}");
     drop(stream);
     assert_eq!(profile_status(&env)["Display"], "sellaite");
 
@@ -3865,10 +3863,10 @@ fn start_profile_refuses_to_switch_under_sessions_without_force() {
     let eval = tool_call(
         &mut stream,
         920,
-        "evaluate_script",
-        serde_json::json!({"function": "() => location.href"}),
+        "list_console_messages",
+        serde_json::json!({}),
     );
-    assert!(content_text(&eval).contains("evaluated page="), "{eval}");
+    assert!(content_text(&eval).contains("ok page="), "{eval}");
     assert_eq!(launches.launches(), 2);
 }
 
@@ -4029,14 +4027,24 @@ fn take_screenshot_is_disabled_by_default_and_points_to_screenshot_quiet() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("warning: disabled_tools entries match no tool: take_screenshot"),
+        stderr.contains(
+            "warning: disabled_tools entries match no tool: take_screenshot,lighthouse_audit,take_heapsnapshot,performance_*,screencast_*,wait_for,resize_page"
+        ),
         "{stderr}"
     );
 
     let status = daemon_status_json(&env);
     assert_eq!(
         status["DisabledTools"],
-        serde_json::json!(["take_screenshot"])
+        serde_json::json!([
+            "take_screenshot",
+            "lighthouse_audit",
+            "take_heapsnapshot",
+            "performance_*",
+            "screencast_*",
+            "wait_for",
+            "resize_page"
+        ])
     );
     assert_eq!(status["DisabledToolsSource"], "default");
 }
@@ -4226,4 +4234,65 @@ fn invalid_disabled_tools_config_is_rejected() {
     let (ok, output) = env.run_cli(&["profile", "list-profiles"]);
     assert!(!ok, "list-profiles accepted the config: {output}");
     assert!(output.contains("invalid disabled_tools entry"), "{output}");
+}
+
+#[test]
+fn evaluate_script_runs_on_the_daemon_and_uid_args_still_reach_mcp() {
+    let mut env = TestEnv::new("nativeeval");
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+
+    // The fake CDP answers the page-side JSON.stringify wrapper with the string "false"; the fake
+    // MCP would answer "evaluated page=...".
+    let eval = tool_call(
+        &mut stream,
+        700,
+        "evaluate_script",
+        serde_json::json!({"function": "() => false", "waitForStableDom": false}),
+    );
+    assert_eq!(
+        content_text(&eval),
+        "Script ran on page and returned:\n```json\nfalse\n```",
+        "{eval}"
+    );
+
+    let missing = tool_error_text(&tool_call(
+        &mut stream,
+        701,
+        "evaluate_script",
+        serde_json::json!({}),
+    ));
+    assert!(
+        missing.contains("Specify exactly one of function or sourcePath."),
+        "{missing}"
+    );
+
+    let reload = tool_error_text(&tool_call(
+        &mut stream,
+        702,
+        "navigate_page",
+        serde_json::json!({"type": "reload", "handleBeforeUnload": "dismiss"}),
+    ));
+    assert!(reload.contains("handleBeforeUnload"), "{reload}");
+
+    let list = json_roundtrip(
+        &mut stream,
+        serde_json::json!({"jsonrpc": "2.0", "id": 703, "method": "tools/list", "params": {}}),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let evaluate: Vec<_> = tools
+        .iter()
+        .filter(|tool| tool["name"] == "evaluate_script")
+        .collect();
+    assert_eq!(evaluate.len(), 1, "{list}");
+    assert!(
+        evaluate[0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Daemon-native"),
+        "{list}"
+    );
+    assert!(!daemon_stderr(&env).contains("evaluated page="));
 }

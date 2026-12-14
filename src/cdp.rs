@@ -1433,3 +1433,429 @@ fn read_ws_text_body(stream: &mut TcpStream, head: [u8; 2]) -> Result<String, St
         other => Err(format!("unexpected CDP WebSocket opcode {other}")),
     }
 }
+
+/// How `evaluate_script` interprets its source, as chrome-devtools-mcp does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptFormat {
+    /// A function declaration; the daemon calls it with no arguments and awaits the result.
+    Function,
+    /// Classic JavaScript evaluated as is; a promise result is awaited.
+    Script,
+}
+
+/// The page-side wrapper of a `function` source: call it, await it, and return
+/// `JSON.stringify` of the result. A thrown value that is not an Error becomes one, so its text
+/// survives, as in chrome-devtools-mcp.
+pub(crate) fn evaluate_function_expression(source: &str) -> String {
+    let source = source.trim_end();
+    let source = source.strip_suffix(';').unwrap_or(source);
+    format!(
+        "(async () => {{ const __cdtFn = (\n{source}\n); try {{ return JSON.stringify(await __cdtFn()); }} catch (err) {{ if (err instanceof Error || (typeof err === 'object' && err !== null && typeof err.message === 'string')) {{ throw err; }} let message; try {{ message = typeof err === 'object' && err !== null ? JSON.stringify(err) : String(err); }} catch {{ message = String(err); }} throw new Error(message); }} }})()"
+    )
+}
+
+fn exception_text(details: &Value) -> String {
+    details
+        .get("exception")
+        .and_then(|exception| exception.get("description"))
+        .and_then(|description| description.as_str())
+        .or_else(|| details.get("text").and_then(|text| text.as_str()))
+        .unwrap_or("unknown evaluation error")
+        .to_string()
+}
+
+/// `JSON.stringify` of a primitive `RemoteObject` that has no objectId, or `None` for
+/// `undefined`.
+pub(crate) fn stringify_primitive(remote: &Value) -> Result<Option<String>, String> {
+    if remote.get("type").and_then(|value| value.as_str()) == Some("undefined") {
+        return Ok(None);
+    }
+    if let Some(unserializable) = remote
+        .get("unserializableValue")
+        .and_then(|value| value.as_str())
+    {
+        return match unserializable {
+            "-0" => Ok(Some("0".to_string())),
+            value if value.ends_with('n') => {
+                Err("TypeError: Do not know how to serialize a BigInt".to_string())
+            }
+            _ => Ok(Some("null".to_string())),
+        };
+    }
+    Ok(Some(
+        remote
+            .get("value")
+            .cloned()
+            .unwrap_or(Value::Null)
+            .to_string(),
+    ))
+}
+
+fn evaluation_error(error: String) -> String {
+    if is_transient_navigation_error(&error) {
+        format!(
+            "{error} (the page navigated while the script ran, so its result was lost; wait for the new page with wait_for_js and read it again)"
+        )
+    } else if error.starts_with("failed to read CDP WebSocket frame") {
+        format!(
+            "the script did not finish before the timeout (raise timeout, up to 300000ms, for a slow script): {error}"
+        )
+    } else {
+        error
+    }
+}
+
+/// Runs `source` in the session's tab with `Runtime.evaluate` and returns what
+/// chrome-devtools-mcp's `evaluate_script` would print: the `JSON.stringify` text of the result,
+/// or `None` for `undefined`. The call waits on its own CDP connection, never on the MCP tool
+/// mutex.
+pub(crate) fn evaluate_script(
+    port: u16,
+    target_id: &str,
+    source: &str,
+    format: ScriptFormat,
+    timeout: Duration,
+    wait_for_stable_dom: bool,
+) -> Result<Option<String>, String> {
+    let mut client = connect_page_client(port, target_id)?;
+    client.set_read_timeout(timeout)?;
+    let output = match format {
+        ScriptFormat::Function => {
+            let response = client
+                .call(serde_json::json!({
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": evaluate_function_expression(source),
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                        "userGesture": true
+                    }
+                }))
+                .map_err(evaluation_error)?;
+            let result = response
+                .get("result")
+                .ok_or_else(|| "Runtime.evaluate returned no result".to_string())?;
+            if let Some(details) = result.get("exceptionDetails") {
+                return Err(evaluation_error(exception_text(details)));
+            }
+            let remote = result.get("result").cloned().unwrap_or(Value::Null);
+            remote
+                .get("value")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        }
+        ScriptFormat::Script => {
+            let response = client
+                .call(serde_json::json!({
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": source,
+                        "awaitPromise": true,
+                        "returnByValue": false,
+                        "userGesture": true,
+                        "objectGroup": "cdt-evaluate-script"
+                    }
+                }))
+                .map_err(evaluation_error)?;
+            let result = response
+                .get("result")
+                .ok_or_else(|| "Runtime.evaluate returned no result".to_string())?;
+            if let Some(details) = result.get("exceptionDetails") {
+                return Err(evaluation_error(exception_text(details)));
+            }
+            let remote = result.get("result").cloned().unwrap_or(Value::Null);
+            let output = match remote.get("objectId").and_then(|value| value.as_str()) {
+                Some(object_id) => {
+                    let response = client
+                        .call(serde_json::json!({
+                            "method": "Runtime.callFunctionOn",
+                            "params": {
+                                "objectId": object_id,
+                                "functionDeclaration": "function () { return JSON.stringify(this); }",
+                                "returnByValue": true
+                            }
+                        }))
+                        .map_err(evaluation_error);
+                    let _ = client.call(serde_json::json!({
+                        "method": "Runtime.releaseObjectGroup",
+                        "params": { "objectGroup": "cdt-evaluate-script" }
+                    }));
+                    let response = response?;
+                    let result = response
+                        .get("result")
+                        .ok_or_else(|| "Runtime.callFunctionOn returned no result".to_string())?;
+                    if let Some(details) = result.get("exceptionDetails") {
+                        return Err(evaluation_error(exception_text(details)));
+                    }
+                    result
+                        .get("result")
+                        .and_then(|remote| remote.get("value"))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                }
+                None => stringify_primitive(&remote)?,
+            };
+            output
+        }
+    };
+    if wait_for_stable_dom {
+        wait_for_stable_dom_after(&mut client);
+    }
+    Ok(output)
+}
+
+/// After a script ran, waits until the DOM has had no mutation for 100ms, for at most 3 seconds,
+/// as chrome-devtools-mcp does with `waitForStableDom`. The quiet period is measured with
+/// `performance.now()` polled from the daemon, so timer throttling in a background tab does not
+/// stretch it. Errors (a navigation, a missing body) end the wait.
+fn wait_for_stable_dom_after(client: &mut CdpClient) {
+    let _ = client.set_read_timeout(Duration::from_secs(3));
+    let installed = evaluate_value(
+        client,
+        "(() => { if (!document.body) return false; const state = { last: performance.now() }; const observer = new MutationObserver(() => { state.last = performance.now(); }); observer.observe(document.body, { childList: true, subtree: true, attributes: true }); window.__cdtStableDom = { state, observer }; return true; })()",
+    );
+    if !matches!(installed, Ok(Value::Bool(true))) {
+        return;
+    }
+    let started = Instant::now();
+    let check = "(() => { const w = window.__cdtStableDom; if (!w) return true; if (performance.now() - w.state.last < 100) return false; w.observer.disconnect(); delete window.__cdtStableDom; return true; })()";
+    while started.elapsed() < Duration::from_secs(3) {
+        match evaluate_value(client, check) {
+            Ok(Value::Bool(false)) => thread::sleep(Duration::from_millis(25)),
+            _ => return,
+        }
+    }
+    let _ = evaluate_value(
+        client,
+        "(() => { const w = window.__cdtStableDom; if (w) { w.observer.disconnect(); delete window.__cdtStableDom; } return true; })()",
+    );
+}
+
+/// What `navigate_page` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Navigation {
+    Url(String),
+    Back,
+    Forward,
+    Reload { ignore_cache: bool },
+}
+
+impl Navigation {
+    fn failure_prefix(&self) -> &'static str {
+        match self {
+            Navigation::Url(_) => "Unable to navigate in the selected page",
+            Navigation::Back => "Unable to navigate back in the selected page",
+            Navigation::Forward => "Unable to navigate forward in the selected page",
+            Navigation::Reload { .. } => "Unable to reload the selected page",
+        }
+    }
+}
+
+/// Navigates the session's tab with CDP and waits until the new document has loaded
+/// (`readyState === 'complete'`), as chrome-devtools-mcp's `navigate_page` does. Returns the
+/// message chrome-devtools-mcp prints and the URL the tab ends on.
+///
+/// A marker on `window` tells the old document from the new one, so a poll that runs before the
+/// navigation commits does not take the old page's `complete` for the new one. Back and forward
+/// wait for the history index to move instead, which also covers same-document entries and pages
+/// restored from the back/forward cache.
+pub(crate) fn navigate_page(
+    port: u16,
+    target_id: &str,
+    navigation: &Navigation,
+    init_script: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let mut client = connect_page_client(port, target_id)?;
+    let started = Instant::now();
+    let remaining = |started: Instant| timeout.saturating_sub(started.elapsed());
+    client.set_read_timeout(timeout.max(Duration::from_secs(1)))?;
+    let init_script_id = match init_script {
+        Some(source) => client
+            // Scripts added for new documents run only while the Page domain is enabled on the
+            // connection that added them.
+            .call(serde_json::json!({ "method": "Page.enable", "params": {} }))
+            .and_then(|_| {
+                client.call(serde_json::json!({
+                    "method": "Page.addScriptToEvaluateOnNewDocument",
+                    "params": { "source": source }
+                }))
+            })?
+            .pointer("/result/identifier")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        None => None,
+    };
+    let outcome = navigate_page_with(&mut client, navigation, timeout, started, &remaining);
+    if let Some(identifier) = init_script_id {
+        let _ = client.set_read_timeout(Duration::from_secs(3));
+        let _ = client.call(serde_json::json!({
+            "method": "Page.removeScriptToEvaluateOnNewDocument",
+            "params": { "identifier": identifier }
+        }));
+    }
+    let final_url =
+        outcome.map_err(|error| format!("{}: {error}.", navigation.failure_prefix()))?;
+    let message = match navigation {
+        Navigation::Url(url) => format!("Successfully navigated to {url}."),
+        Navigation::Back => format!("Successfully navigated back to {final_url}."),
+        Navigation::Forward => format!("Successfully navigated forward to {final_url}."),
+        Navigation::Reload { .. } => "Successfully reloaded the page.".to_string(),
+    };
+    Ok((message, final_url))
+}
+
+fn navigate_page_with(
+    client: &mut CdpClient,
+    navigation: &Navigation,
+    timeout: Duration,
+    started: Instant,
+    remaining: &dyn Fn(Instant) -> Duration,
+) -> Result<String, String> {
+    let token = format!(
+        "{:x}{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+        std::process::id()
+    );
+    let _ = evaluate_value(client, &format!("window.__cdtNavigation = '{token}'"));
+    let still_old_document = format!("window.__cdtNavigation === '{token}'");
+    match navigation {
+        Navigation::Url(url) => {
+            let response = client.call(serde_json::json!({
+                "method": "Page.navigate",
+                "params": { "url": url }
+            }))?;
+            if let Some(error_text) = response
+                .pointer("/result/errorText")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+            {
+                return Err(error_text.to_string());
+            }
+            // A same-document navigation (a fragment change) has no loader and no new document.
+            let new_document = response
+                .pointer("/result/loaderId")
+                .and_then(|value| value.as_str())
+                .is_some_and(|value| !value.is_empty());
+            let wait_old = if new_document {
+                Some(still_old_document.as_str())
+            } else {
+                None
+            };
+            wait_navigation_loaded(client, wait_old, None, timeout, started, remaining)
+        }
+        Navigation::Reload { ignore_cache } => {
+            client.call(serde_json::json!({
+                "method": "Page.reload",
+                "params": { "ignoreCache": ignore_cache }
+            }))?;
+            wait_navigation_loaded(
+                client,
+                Some(still_old_document.as_str()),
+                None,
+                timeout,
+                started,
+                remaining,
+            )
+        }
+        Navigation::Back | Navigation::Forward => {
+            let history = client.call(serde_json::json!({
+                "method": "Page.getNavigationHistory",
+                "params": {}
+            }))?;
+            let current = history
+                .pointer("/result/currentIndex")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| "Page.getNavigationHistory returned no currentIndex".to_string())?;
+            let entries = history
+                .pointer("/result/entries")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let target = if *navigation == Navigation::Back {
+                current - 1
+            } else {
+                current + 1
+            };
+            let entry = usize::try_from(target)
+                .ok()
+                .and_then(|index| entries.get(index))
+                .ok_or_else(|| "there is no history entry to go to".to_string())?;
+            let entry_id = entry
+                .get("id")
+                .cloned()
+                .ok_or_else(|| "the history entry has no id".to_string())?;
+            client.call(serde_json::json!({
+                "method": "Page.navigateToHistoryEntry",
+                "params": { "entryId": entry_id }
+            }))?;
+            wait_navigation_loaded(client, None, Some(target), timeout, started, remaining)
+        }
+    }
+}
+
+/// Polls until the navigation committed (the old document's marker is gone, or the history index
+/// reached `history_index`) and the document is `complete`; returns `location.href`.
+fn wait_navigation_loaded(
+    client: &mut CdpClient,
+    old_document: Option<&str>,
+    history_index: Option<i64>,
+    timeout: Duration,
+    started: Instant,
+    remaining: &dyn Fn(Instant) -> Duration,
+) -> Result<String, String> {
+    let _ = client.set_read_timeout(Duration::from_secs(3));
+    let condition = match old_document {
+        Some(old) => format!(
+            "(() => !({old}) && document.readyState === 'complete' ? location.href : null)()"
+        ),
+        None => "(() => document.readyState === 'complete' ? location.href : null)()".to_string(),
+    };
+    loop {
+        let committed = match history_index {
+            Some(index) => {
+                client
+                    .call(serde_json::json!({
+                        "method": "Page.getNavigationHistory",
+                        "params": {}
+                    }))
+                    .ok()
+                    .and_then(|history| {
+                        history
+                            .pointer("/result/currentIndex")
+                            .and_then(|v| v.as_i64())
+                    })
+                    == Some(index)
+            }
+            None => true,
+        };
+        if committed {
+            match evaluate_value(client, &condition) {
+                Ok(Value::String(url)) => return Ok(url),
+                Ok(_) => {}
+                Err(error) if is_transient_navigation_error(&error) => {}
+                Err(error) if error.starts_with("failed to read CDP WebSocket frame") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if remaining(started).is_zero() {
+            return Err(format!(
+                "Navigation timeout of {} ms exceeded",
+                timeout.as_millis()
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Writes `evaluate_script` output to `path` with its extension replaced by `.json`, as
+/// chrome-devtools-mcp does; the path must be under HOME or the OS temp directory.
+pub(crate) fn save_script_output(path: &Path, text: &str) -> Result<PathBuf, String> {
+    let output = allowed_output_path(path, "evaluate_script")?.with_extension("json");
+    fs::write(&output, text)
+        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+    Ok(output)
+}

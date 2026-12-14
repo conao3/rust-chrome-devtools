@@ -12,7 +12,15 @@ use std::env;
 pub(crate) const DISABLED_TOOLS_ENV: &str = "CHROME_DEVTOOLS_DISABLED_TOOLS";
 
 /// Tools disabled when neither the environment nor the profile sets a list.
-pub(crate) const DEFAULT_DISABLED_TOOLS: &[&str] = &["take_screenshot"];
+pub(crate) const DEFAULT_DISABLED_TOOLS: &[&str] = &[
+    "take_screenshot",
+    "lighthouse_audit",
+    "take_heapsnapshot",
+    "performance_*",
+    "screencast_*",
+    "wait_for",
+    "resize_page",
+];
 
 /// Where the effective list came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,9 +55,14 @@ pub(crate) const ALTERNATIVES: &[(&str, &str, &str)] = &[
         "screenshot_quiet {filePath, format?, quality?, fullPage?, selector?}",
     ),
     (
-        "navigate_page",
-        "goto",
-        "goto {url, waitSelector?, waitExpression?}",
+        "wait_for",
+        "wait_for_js",
+        "wait_for_js {expression | selector, timeout?} (text: expression \"document.body.innerText.includes('...')\")",
+    ),
+    (
+        "resize_page",
+        "emulate",
+        "emulate {viewport: \"<width>x<height>x<devicePixelRatio>\"}, which changes only the session's tab",
     ),
     (
         "click",

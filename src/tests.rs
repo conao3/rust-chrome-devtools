@@ -1490,7 +1490,36 @@ fn disabled_tool_patterns_match_exact_names_and_prefixes() {
 #[test]
 fn disabled_tools_env_overrides_config_and_config_overrides_default() {
     let default = DisabledTools::resolve(None, None);
-    assert_eq!(default.patterns, vec!["take_screenshot"]);
+    assert_eq!(
+        default.patterns,
+        DEFAULT_DISABLED_TOOLS
+            .iter()
+            .map(|tool| tool.to_string())
+            .collect::<Vec<_>>()
+    );
+    for tool in [
+        "take_screenshot",
+        "lighthouse_audit",
+        "take_heapsnapshot",
+        "performance_start_trace",
+        "performance_stop_trace",
+        "performance_analyze_insight",
+        "screencast_start",
+        "screencast_stop",
+        "wait_for",
+        "resize_page",
+    ] {
+        assert!(default.is_disabled(tool), "{tool}");
+    }
+    for tool in [
+        "wait_for_js",
+        "take_snapshot",
+        "evaluate_script",
+        "navigate_page",
+        "emulate",
+    ] {
+        assert!(!default.is_disabled(tool), "{tool}");
+    }
     assert_eq!(default.source, DisabledToolsSource::Default);
 
     let config = DisabledTools::resolve(None, Some("click"));
@@ -1532,7 +1561,10 @@ fn disabled_tool_error_names_the_replacement_only_when_it_is_enabled() {
 #[test]
 fn disabled_tool_replacements_are_daemon_native_tools_named_in_their_usage() {
     for (disabled, replacement, usage) in ALTERNATIVES {
-        assert!(is_native_tool(replacement), "{disabled} -> {replacement}");
+        assert!(
+            is_native_tool(replacement) || *replacement == "emulate",
+            "{disabled} -> {replacement}"
+        );
         assert!(!is_native_tool(disabled), "{disabled} is daemon-native");
         assert!(usage.starts_with(replacement), "{usage}");
     }
@@ -1569,4 +1601,66 @@ fn parse_config_reads_disabled_tools_and_rejects_invalid_entries() {
     );
     let error = parse_config("[[profiles]]\nname = \"p\"\ndisabled_tools = \"a*b\"\n").unwrap_err();
     assert!(error.contains("line 3"), "{error}");
+}
+
+#[test]
+fn evaluate_function_expression_wraps_the_source_like_chrome_devtools_mcp() {
+    let expression = evaluate_function_expression("() => 1; \n");
+    assert!(
+        expression.contains("const __cdtFn = (\n() => 1\n);"),
+        "{expression}"
+    );
+    assert!(expression.contains("JSON.stringify(await __cdtFn())"));
+    // A trailing line comment stays inside the parentheses' own line.
+    let commented = evaluate_function_expression("() => 2 // two");
+    assert!(commented.contains("(\n() => 2 // two\n)"), "{commented}");
+}
+
+#[test]
+fn stringify_primitive_matches_json_stringify() {
+    let undefined = serde_json::json!({"type": "undefined"});
+    assert_eq!(stringify_primitive(&undefined).unwrap(), None);
+    let text = serde_json::json!({"type": "string", "value": "a\"b"});
+    assert_eq!(stringify_primitive(&text).unwrap().unwrap(), r#""a\"b""#);
+    let number = serde_json::json!({"type": "number", "value": 3});
+    assert_eq!(stringify_primitive(&number).unwrap().unwrap(), "3");
+    let nan = serde_json::json!({"type": "number", "unserializableValue": "NaN"});
+    assert_eq!(stringify_primitive(&nan).unwrap().unwrap(), "null");
+    let null = serde_json::json!({"type": "object", "subtype": "null", "value": null});
+    assert_eq!(stringify_primitive(&null).unwrap().unwrap(), "null");
+    let bigint = serde_json::json!({"type": "bigint", "unserializableValue": "5n"});
+    assert!(stringify_primitive(&bigint).is_err());
+}
+
+#[test]
+fn evaluate_script_with_uid_args_goes_to_mcp() {
+    assert!(runs_natively("evaluate_script", None));
+    assert!(runs_natively(
+        "evaluate_script",
+        Some(&serde_json::json!({"function": "() => 1", "args": []}))
+    ));
+    assert!(!runs_natively(
+        "evaluate_script",
+        Some(&serde_json::json!({"function": "(el) => el.id", "args": ["1_2"]}))
+    ));
+    assert!(runs_natively(
+        "navigate_page",
+        Some(&serde_json::json!({"type": "reload"}))
+    ));
+    assert!(!runs_natively("take_snapshot", None));
+}
+
+#[test]
+fn native_definitions_replace_mcp_definitions_of_the_same_name() {
+    let line = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"evaluate_script","description":"mcp"},{"name":"navigate_page","description":"mcp"},{"name":"click"}]}}"#;
+    let injected = inject_native_tool_defs(line);
+    let names = tool_names(&injected);
+    for name in ["evaluate_script", "navigate_page", "goto", "click"] {
+        assert_eq!(
+            names.iter().filter(|tool| *tool == name).count(),
+            1,
+            "{name}: {names:?}"
+        );
+    }
+    assert!(!injected.contains(r#""description":"mcp""#), "{injected}");
 }

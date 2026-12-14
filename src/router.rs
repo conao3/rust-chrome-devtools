@@ -1781,7 +1781,25 @@ pub(crate) fn is_native_tool(name: &str) -> bool {
             | "type_into"
             | "close_page_quiet"
             | "print_pdf_quiet"
+            | "evaluate_script"
+            | "navigate_page"
     )
+}
+
+/// Whether the daemon runs this call itself. `evaluate_script` with element uids in `args` goes to
+/// chrome-devtools-mcp, which owns the snapshot the uids come from.
+pub(crate) fn runs_natively(name: &str, arguments: Option<&serde_json::Value>) -> bool {
+    if !is_native_tool(name) {
+        return false;
+    }
+    if name == "evaluate_script" {
+        let has_uid_args = arguments
+            .and_then(|arguments| arguments.get("args"))
+            .and_then(|args| args.as_array())
+            .is_some_and(|args| !args.is_empty());
+        return !has_uid_args;
+    }
+    true
 }
 
 fn native_tool_defs() -> Vec<serde_json::Value> {
@@ -1936,10 +1954,41 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
                 "required": ["selector", "text"]
             }
         }),
+        serde_json::json!({
+            "name": "evaluate_script",
+            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): evaluate JavaScript in the session page with CDP Runtime.evaluate, on its own connection instead of the MCP tool queue, so a slow script does not hold up other sessions. Returns the result as JSON, so returned values have to be JSON-serializable. Calls with element uids in args are passed to chrome-devtools-mcp. JavaScript dialogs follow the daemon's policy (alert and beforeunload accepted, confirm and prompt dismissed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "function": {"type": "string", "description": "JavaScript source to execute in the page. Provide either this or sourcePath. With format \"function\" (default) it is a function declaration, called with no arguments and awaited, e.g. `() => document.title` or `async () => (await fetch(\"/api\")).status`."},
+                    "sourcePath": {"type": "string", "description": "Absolute path of a JavaScript file under HOME or the OS temp directory; provide either this or function."},
+                    "format": {"type": "string", "enum": ["function", "script"], "description": "\"function\" (default) treats the source as a function declaration; \"script\" evaluates it as classic JavaScript (a promise result is awaited) and does not take args."},
+                    "args": {"type": "array", "items": {"type": "string", "description": "The uid of an element on the page from the page content snapshot"}, "description": "Element uids from take_snapshot to pass to the function; such a call is run by chrome-devtools-mcp."},
+                    "filePath": {"type": "string", "description": "Absolute path under HOME or the OS temp directory to save the output to (its extension becomes .json); omit to return the output inline."},
+                    "waitForStableDom": {"type": "boolean", "description": "Wait, after the script, until the DOM has not changed for 100ms (at most 3s). Pass false if the script only reads data. Defaults to true."},
+                    "timeout": {"type": "number", "description": "max time for the script in ms (default 120000, max 300000)"}
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "navigate_page",
+            "description": "Daemon-native (same arguments and output as chrome-devtools-mcp): go to a URL, or back, forward, or reload, in the session page with CDP, then wait until the new document has loaded. Runs on its own connection instead of the MCP tool queue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["url", "back", "forward", "reload"], "description": "Navigate the page by URL, back or forward in history, or reload (default url when url is given)."},
+                    "url": {"type": "string", "description": "Target URL (only type=url)"},
+                    "ignoreCache": {"type": "boolean", "description": "Whether to ignore cache on reload."},
+                    "timeout": {"type": "integer", "description": "Maximum wait time in milliseconds (default 30000, max 120000; 0 means the default)."},
+                    "initScript": {"type": "string", "description": "A JavaScript script to be executed on each new document before any other scripts for the next navigation."},
+                    "handleBeforeUnload": {"type": "string", "enum": ["accept"], "description": "beforeunload dialogs are accepted; \"dismiss\" is refused."}
+                }
+            }
+        }),
     ]
 }
 
-fn inject_native_tool_defs(line: &str) -> String {
+pub(crate) fn inject_native_tool_defs(line: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
         return line.to_string();
     };
@@ -1950,7 +1999,16 @@ fn inject_native_tool_defs(line: &str) -> String {
     else {
         return line.to_string();
     };
-    tools.extend(native_tool_defs());
+    let native = native_tool_defs();
+    // A tool the daemon serves under chrome-devtools-mcp's name (evaluate_script, navigate_page)
+    // replaces MCP's definition instead of appearing twice.
+    tools.retain(|tool| {
+        let name = tool.get("name").and_then(|name| name.as_str());
+        !native
+            .iter()
+            .any(|def| def.get("name").and_then(|name| name.as_str()) == name)
+    });
+    tools.extend(native);
     value.to_string()
 }
 
@@ -2228,6 +2286,121 @@ fn run_native_tool(
             cdp::set_file_input(port, target_id, selector, &files)?;
             Ok(format!("attached {} file(s) to {selector}", files.len()))
         }
+        "evaluate_script" => {
+            let source = match (
+                arguments.get("function").and_then(|value| value.as_str()),
+                arguments.get("sourcePath").and_then(|value| value.as_str()),
+            ) {
+                (Some(source), None) => source.to_string(),
+                (None, Some(path)) => {
+                    let path = cdp::allowed_input_path(std::path::Path::new(path))?;
+                    std::fs::read_to_string(&path).map_err(|error| {
+                        format!(
+                            "Unable to read script source from {}: {error}",
+                            path.display()
+                        )
+                    })?
+                }
+                _ => return Err("Specify exactly one of function or sourcePath.".to_string()),
+            };
+            let format = match arguments.get("format").and_then(|value| value.as_str()) {
+                None | Some("function") => cdp::ScriptFormat::Function,
+                Some("script") => cdp::ScriptFormat::Script,
+                Some(other) => {
+                    return Err(format!(
+                        "format must be \"function\" or \"script\", not {other:?}"
+                    ));
+                }
+            };
+            let timeout = arguments
+                .get("timeout")
+                .and_then(|value| value.as_u64())
+                .filter(|value| *value > 0)
+                .unwrap_or(120_000)
+                .clamp(1_000, 300_000);
+            let wait_for_stable_dom = arguments
+                .get("waitForStableDom")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            let output = cdp::evaluate_script(
+                port,
+                target_id,
+                &source,
+                format,
+                Duration::from_millis(timeout),
+                wait_for_stable_dom,
+            )?;
+            let output = output.unwrap_or_else(|| "undefined".to_string());
+            match arguments.get("filePath").and_then(|value| value.as_str()) {
+                Some(file_path) => {
+                    let saved = cdp::save_script_output(std::path::Path::new(file_path), &output)?;
+                    Ok(format!(
+                        "Script ran on page. Output saved to {}.",
+                        saved.display()
+                    ))
+                }
+                None => Ok(format!(
+                    "Script ran on page and returned:\n```json\n{output}\n```"
+                )),
+            }
+        }
+        "navigate_page" => {
+            let url = arguments.get("url").and_then(|value| value.as_str());
+            let kind = arguments.get("type").and_then(|value| value.as_str());
+            let navigation = match (kind, url) {
+                (None, None) => return Err("Either URL or a type is required.".to_string()),
+                (None | Some("url"), Some(url)) => cdp::Navigation::Url(url.to_string()),
+                (Some("url"), None) => {
+                    return Err("A URL is required for navigation of type=url.".to_string());
+                }
+                (Some("back"), _) => cdp::Navigation::Back,
+                (Some("forward"), _) => cdp::Navigation::Forward,
+                (Some("reload"), _) => cdp::Navigation::Reload {
+                    ignore_cache: arguments
+                        .get("ignoreCache")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                },
+                (Some(other), _) => {
+                    return Err(format!(
+                        "type must be url, back, forward or reload, not {other:?}"
+                    ));
+                }
+            };
+            if arguments
+                .get("handleBeforeUnload")
+                .and_then(|value| value.as_str())
+                == Some("dismiss")
+            {
+                return Err("handleBeforeUnload \"dismiss\" is not supported: the daemon accepts beforeunload dialogs, so the navigation would go ahead".to_string());
+            }
+            let timeout = arguments
+                .get("timeout")
+                .and_then(|value| value.as_u64())
+                .filter(|value| *value > 0)
+                .unwrap_or(30_000)
+                .clamp(100, 120_000);
+            let init_script = arguments.get("initScript").and_then(|value| value.as_str());
+            let (message, final_url) = cdp::navigate_page(
+                port,
+                target_id,
+                &navigation,
+                init_script,
+                Duration::from_millis(timeout),
+            )?;
+            if let Some(session_id) = session_id {
+                if let Some(page_id) = session_page(sessions, session_id) {
+                    let _ = record_session_page(
+                        sessions,
+                        session_id,
+                        page_id,
+                        session_page_created_by_daemon(sessions, session_id),
+                        Some(final_url),
+                    );
+                }
+            }
+            Ok(message)
+        }
         "print_pdf_quiet" => {
             let file_path = arguments
                 .get("filePath")
@@ -2300,7 +2473,7 @@ pub(crate) fn try_native_tool(
         .and_then(|params| params.get("name"))
         .and_then(|name| name.as_str())?
         .to_string();
-    if !is_native_tool(&name) {
+    if !runs_natively(&name, value.pointer("/params/arguments")) {
         return None;
     }
     // A fresh session has no MCP page id yet. Let the router allocate and record
@@ -2932,7 +3105,7 @@ fn route_request(
             next_id,
             abandoned_ids,
         ),
-        other if is_native_tool(other) => {
+        other if runs_natively(other, value.pointer("/params/arguments")) => {
             let Some(session_id) = session_id else {
                 return Err("native tool requires a bound session".to_string());
             };

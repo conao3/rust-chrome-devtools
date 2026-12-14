@@ -15,9 +15,11 @@ const ROOT_AFTER_HELP: &str = "\
 Profiles are read from ~/.config/chrome-devtools/config.toml (created with a default profile when missing).
 The per-profile daemon assigns each session its own tab and injects pageId for page-scoped MCP tools.
 Different sessions may run concurrently; a second bind on the same session id is rejected.
-Tools in a profile's disabled_tools (default: take_screenshot; config key or CHROME_DEVTOOLS_DISABLED_TOOLS
-in the daemon's environment) are hidden from tools/list, and a call of one fails with the replacement
-to use (take_screenshot -> screenshot_quiet). daemon get-daemon-status shows the list as DisabledTools.
+Tools in a profile's disabled_tools (default: take_screenshot, lighthouse_audit, take_heapsnapshot,
+performance_*, screencast_*, wait_for, resize_page; config key or CHROME_DEVTOOLS_DISABLED_TOOLS in the
+daemon's environment) are hidden from tools/list, and a call of one fails with the replacement to use
+(take_screenshot -> screenshot_quiet, wait_for -> wait_for_js). daemon get-daemon-status shows the list as
+DisabledTools. evaluate_script and navigate_page run in the daemon over CDP, outside the MCP tool queue.
 
 Examples:
   SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)

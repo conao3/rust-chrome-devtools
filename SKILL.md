@@ -22,7 +22,7 @@ Use `chrome-devtools` when you need browser automation through Chrome DevTools M
 - Do not use `mcp forward-direct-requests` for a split `take_snapshot` then `click`/`fill` workflow; direct mode starts a separate MCP process and the snapshot cache is lost.
 - Take a fresh snapshot before using `click`, `fill`, or other uid-based actions if the page may have changed.
 - On very large pages (huge DOM, e.g. big GitHub PR file views) `take_snapshot` can take minutes: Chrome's full accessibility-tree dump scales super-linearly with node count. Heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`) get a 300s deadline (others 120s). If a heavy call times out it usually still completed in the background and blocks the next tool call until done — prefer targeted `evaluate_script` over full snapshots on such pages.
-- Use only the tools `tools/list` (`mcp list-tools`) shows. The daemon hides the tools in the profile's `disabled_tools` (default: `take_screenshot`) and answers a call of one with an error that names the replacement; switch to that tool instead of retrying. `daemon get-daemon-status` shows the list as `DisabledTools`.
+- Use only the tools `tools/list` (`mcp list-tools`) shows. The daemon hides the tools in the profile's `disabled_tools` (default: `take_screenshot`, `lighthouse_audit`, `take_heapsnapshot`, `performance_*`, `screencast_*`, `wait_for`, `resize_page`) and answers a call of one with an error that names the replacement; switch to that tool instead of retrying. `daemon get-daemon-status` shows the list as `DisabledTools`.
 - Take screenshots with `screenshot_quiet` (viewport, `fullPage: true`, or `selector`). `take_screenshot` holds chrome-devtools-mcp's single tool mutex while it waits for the page, which blocks every session on the profile.
 - Do not start or kill the user's regular Chrome unless explicitly asked.
 - Finish logins and every other browser step yourself in the profile, with its saved sessions and password manager. Hand over to the user only a step that needs the user's own device, such as a phone approval, a QR code or an SMS code.
@@ -31,7 +31,7 @@ Use `chrome-devtools` when you need browser automation through Chrome DevTools M
 
 ## Tool Argument Notes
 
-- `navigate_page` requires a `type` discriminator: `{"type":"url","url":"...","timeout":30000}`. A bare `{"url":"..."}` fails with "Either URL or a type is required".
+- `navigate_page` takes `{"url":"...","timeout":30000}` (type `url` is implied) or `{"type":"back"|"forward"|"reload"}`; with neither `url` nor `type` it fails with "Either URL or a type is required.".
 - If a tool fails with "The selected page has been closed", start the batch with `list_pages` and open a fresh page via `new_page` (URL argument required) instead of relying on the previously selected page.
 - `fill` on a checkbox/toggle takes `value: "true"` / `"false"`. `click` and `fill` accept `includeSnapshot: true` to return a snapshot of the page right after the action.
 - `new_page`'s `isolatedContext` argument is stripped automatically (with a warning): isolated contexts are incognito-like and disable extensions. When you need a separate login state, add another profile to `~/.config/chrome-devtools/config.toml` instead.
@@ -44,6 +44,8 @@ The daemon adds tools of its own on top of the MCP tool set (they appear in `too
 
 Each session is pinned to the CDP target id of its tab. Navigation, redirects, hash changes and SPA route changes alter the URL but not the target, and tabs that share a URL are told apart, because `new_page` and `select_page` pin the tab's target id when the session takes it. These tools never fall back to another tab: when the session's tab is gone they fail with `session page target <id> is gone; create a new session`, and a page that cannot be pinned fails with `could not tell which tab is the session page` (run `select_page` again or create a new session). Several agents can therefore drive one Chrome profile at the same time without stealing each other's tabs.
 
+- `evaluate_script` and `navigate_page` keep chrome-devtools-mcp's names, arguments and output, but the daemon runs them over CDP on the session's own connection, so a slow script or page load does not block other sessions. `evaluate_script` takes `timeout` (default 120000ms, max 300000) for slow scripts; a call with snapshot uids in `args` still goes to chrome-devtools-mcp. `navigate_page` supports `url`, `back`, `forward` and `reload` (`ignoreCache`, `initScript`, `timeout`); `handleBeforeUnload: "dismiss"` is refused.
+- Wait for text with `wait_for_js {expression: "document.body.innerText.includes('...')"}` (`wait_for` is disabled), and change the viewport with `emulate {viewport: "1280x800x1"}` (`resize_page` is disabled; it resizes the shared Chrome window).
 - `goto {url, waitSelector?, waitExpression?, timeout?, interval?}` — navigate the session page without foregrounding Chrome, then wait in the same tool call. `waitSelector` and `waitExpression` are mutually exclusive; without either it waits for `document.readyState === 'complete'`. When the condition is not met in time, the error carries the current URL, title, `readyState` and what the condition evaluated to (`wait_for_js` reports the same).
 - `screenshot_quiet {filePath, format?, quality?, fullPage?, selector?}` — save a screenshot directly through CDP without selecting the page or entering the MCP queue: the visible viewport by default, the whole scrollable page with `fullPage: true`, or the element matching a top-document CSS `selector` (no `>>>`; mutually exclusive with `fullPage`). Slow frames are retried with longer waits (up to 60 seconds), so WebGL pages work too. `filePath` must be absolute and under `$HOME` or the OS temp directory.
 - `wait_for_js {expression | selector, timeout?, interval?}` — poll a JS expression (or CSS selector) until truthy. Use instead of fixed `sleep_ms` steps for SPA rendering. Defaults: timeout 30000ms (max 120000), interval 500ms. A throwing/invalid expression fails immediately rather than polling.
@@ -151,7 +153,7 @@ A tool step is considered to have errored if its `Error` is non-null or `Result.
 
 When the batch fails before any step runs (e.g. `unknown session`), stdout still receives `{"Steps": [], "Error": "..."}`, so piping into `jq '.Steps[]'` keeps working; check the exit code to detect failure.
 
-Common tool argument mistake: `navigate_page` requires a `type` discriminator, e.g. `{"type":"url","url":"...","timeout":30000}` — a bare `{"url":"..."}` fails with "Either URL or a type is required".
+Common tool argument mistake: `navigate_page` needs `url` or `type`, e.g. `{"url":"...","timeout":30000}` or `{"type":"reload"}` — with neither it fails with "Either URL or a type is required.".
 
 ### Other parameters
 
