@@ -13,6 +13,8 @@ pub(crate) struct Profile {
     pub(crate) name: String,
     pub(crate) user_data_dir: String,
     pub(crate) wayland_display: Option<String>,
+    /// Raw `disabled_tools` value (validated); `None` when the profile does not set it.
+    pub(crate) disabled_tools: Option<String>,
 }
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ pub(crate) struct ProfileBuilder {
     name: Option<String>,
     user_data_dir: Option<String>,
     wayland_display: Option<String>,
+    disabled_tools: Option<String>,
 }
 
 pub(crate) const CONFIG_RELATIVE_PATH: &str = ".config/chrome-devtools/config.toml";
@@ -99,6 +102,12 @@ pub(crate) fn parse_config(content: &str) -> Result<Config, String> {
             "wayland_display" => {
                 profile.wayland_display = Some(parse_toml_string(value, line_number)?)
             }
+            "disabled_tools" => {
+                let raw = parse_toml_string(value, line_number)?;
+                crate::tool_filter::parse_disabled_tools(&raw)
+                    .map_err(|error| format!("line {line_number}: {error}"))?;
+                profile.disabled_tools = Some(raw);
+            }
             unknown => {
                 return Err(format!(
                     "line {line_number}: unknown profile key: {unknown}"
@@ -140,6 +149,7 @@ pub(crate) fn push_profile(
         name,
         user_data_dir,
         wayland_display: builder.wayland_display,
+        disabled_tools: builder.disabled_tools,
     });
     Ok(())
 }

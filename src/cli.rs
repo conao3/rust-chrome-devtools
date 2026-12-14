@@ -15,6 +15,9 @@ const ROOT_AFTER_HELP: &str = "\
 Profiles are read from ~/.config/chrome-devtools/config.toml (created with a default profile when missing).
 The per-profile daemon assigns each session its own tab and injects pageId for page-scoped MCP tools.
 Different sessions may run concurrently; a second bind on the same session id is rejected.
+Tools in a profile's disabled_tools (default: take_screenshot; config key or CHROME_DEVTOOLS_DISABLED_TOOLS
+in the daemon's environment) are hidden from tools/list, and a call of one fails with the replacement
+to use (take_screenshot -> screenshot_quiet). daemon get-daemon-status shows the list as DisabledTools.
 
 Examples:
   SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)
@@ -38,7 +41,7 @@ Value references inside Args:
 Output:
   {\"Steps\":[{\"Type\":\"tool\",\"Name\":...,\"Label\":...,\"Result\":<MCP tools/call result>,\"Error\":<MCP error or null>}, ...]}
   A step whose page navigated (Execution context was destroyed) has \"Navigated\":true and Error null.
-  A tool step errored when Error is non-null or Result.isError is true. By default the batch continues;
+  A tool step errored when Error is non-null or Result.isError is true (a disabled tool's step too). By default the batch continues;
   --fail-fast or \"OnError\":\"stop\" stops after that step, prints the partial Steps and exits 254.
   When the batch fails before the first step, Steps is empty and Error holds the message.
 
@@ -105,7 +108,7 @@ enum SessionCommand {
 
 #[derive(Subcommand)]
 enum McpCommand {
-    /// List the MCP tools (chrome-devtools-mcp tools and daemon-native tools) through the profile daemon
+    /// List the MCP tools (chrome-devtools-mcp tools and daemon-native tools, minus the profile's disabled_tools) through the profile daemon
     #[command(name = "list-tools")]
     ListTools(ProfileArgs),
     /// Run steps (tool calls and sleeps) in order on one session and print the result of every step
@@ -826,6 +829,18 @@ fn daemon_status(profile: &Profile) -> Result<Value> {
                 None => "unknown",
             };
             map.insert("Chrome".to_string(), json!(chrome));
+            if let Some(source) = fields.get("disabled_tools_source") {
+                let tools: Vec<Value> = fields
+                    .get("disabled_tools")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|tool| !tool.is_empty())
+                    .map(|tool| json!(tool))
+                    .collect();
+                map.insert("DisabledTools".to_string(), Value::Array(tools));
+                map.insert("DisabledToolsSource".to_string(), source.clone());
+            }
             map.insert("ChromePort".to_string(), json!(port));
         }
     }

@@ -436,33 +436,112 @@ pub(crate) fn allowed_input_path(path: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// What `screenshot_quiet` captures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenshotArea<'a> {
+    /// The visible viewport.
+    Viewport,
+    /// The whole scrollable page.
+    FullPage,
+    /// The border box of the first element matching a CSS selector in the top document.
+    Selector(&'a str),
+}
+
+/// The `clip` for `Page.captureScreenshot` (document CSS pixels), or `None` for the viewport.
+fn screenshot_clip(
+    client: &mut CdpClient,
+    area: ScreenshotArea<'_>,
+) -> Result<Option<Value>, String> {
+    match area {
+        ScreenshotArea::Viewport => Ok(None),
+        ScreenshotArea::FullPage => {
+            let metrics = client.call(serde_json::json!({
+                "method": "Page.getLayoutMetrics",
+                "params": {}
+            }))?;
+            let size = metrics
+                .pointer("/result/cssContentSize")
+                .or_else(|| metrics.pointer("/result/contentSize"))
+                .ok_or_else(|| "Page.getLayoutMetrics returned no content size".to_string())?;
+            let width = size.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let height = size.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            if width <= 0.0 || height <= 0.0 {
+                return Err(format!("page content size is {width}x{height}"));
+            }
+            Ok(Some(serde_json::json!({
+                "x": 0, "y": 0, "width": width.ceil(), "height": height.ceil(), "scale": 1
+            })))
+        }
+        ScreenshotArea::Selector(selector) => {
+            if selector.contains(">>>") {
+                return Err(
+                    "screenshot_quiet selector does not support >>> (iframes); use fullPage or the viewport"
+                        .to_string(),
+                );
+            }
+            let selector_json = serde_json::to_string(selector)
+                .map_err(|error| format!("invalid selector: {error}"))?;
+            let rect = evaluate_value(
+                client,
+                &format!(
+                    "(() => {{ const el = document.querySelector({selector_json}); if (!el) return null; const r = el.getBoundingClientRect(); return {{ x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height }}; }})()"
+                ),
+            )?;
+            if rect.is_null() {
+                return Err(format!("no element matches selector {selector}"));
+            }
+            let field = |key: &str| rect.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let (width, height) = (field("width"), field("height"));
+            if width <= 0.0 || height <= 0.0 {
+                return Err(format!(
+                    "element matching {selector} has no size ({width}x{height})"
+                ));
+            }
+            Ok(Some(serde_json::json!({
+                "x": field("x"), "y": field("y"), "width": width, "height": height, "scale": 1
+            })))
+        }
+    }
+}
+
 pub(crate) fn screenshot_quiet(
     port: u16,
     target_id: &str,
     file_path: &Path,
     format: &str,
     quality: Option<u64>,
+    area: ScreenshotArea<'_>,
 ) -> Result<PathBuf, String> {
     let output = allowed_output_path(file_path, "screenshot_quiet")?;
     let mut params = serde_json::json!({
         "format": format,
         "fromSurface": true,
-        "captureBeyondViewport": false
+        "captureBeyondViewport": area != ScreenshotArea::Viewport
     });
     if matches!(format, "jpeg" | "webp") {
         if let Some(quality) = quality {
             params["quality"] = serde_json::json!(quality.clamp(0, 100));
         }
     }
+    // A full page or a tall element takes longer to render than the viewport.
+    let read_timeout = if area == ScreenshotArea::Viewport {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(60)
+    };
     // A newly-created background target can briefly accept CDP connections but
     // delay its first paint. Retry transport failures without activating the tab.
     let started = Instant::now();
     let response = loop {
         let attempt = connect_page_client(port, target_id).and_then(|mut client| {
-            client.set_read_timeout(Duration::from_secs(5))?;
+            client.set_read_timeout(read_timeout)?;
+            let mut params = params.clone();
+            if let Some(clip) = screenshot_clip(&mut client, area)? {
+                params["clip"] = clip;
+            }
             client.call(serde_json::json!({
                 "method": "Page.captureScreenshot",
-                "params": params.clone()
+                "params": params
             }))
         });
         match attempt {

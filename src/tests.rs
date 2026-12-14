@@ -6,6 +6,7 @@ use crate::daemon::*;
 use crate::display::*;
 use crate::lock::*;
 use crate::router::*;
+use crate::tool_filter::*;
 use std::collections::HashMap;
 use std::env;
 use std::io::BufRead;
@@ -683,6 +684,7 @@ fn dummy_config() -> Config {
             name: "default".to_string(),
             user_data_dir: "/tmp/x".to_string(),
             wayland_display: None,
+            disabled_tools: None,
         }],
     }
 }
@@ -796,6 +798,7 @@ fn wayland_profile(wayland_display: Option<&str>) -> Profile {
         name: "wl".to_string(),
         user_data_dir: "/tmp/wl".to_string(),
         wayland_display: wayland_display.map(str::to_string),
+        disabled_tools: None,
     }
 }
 
@@ -1457,4 +1460,104 @@ fn user_data_dir_pkill_pattern_is_anchored_and_escaped() {
         user_data_dir_pkill_pattern(Path::new("/home/u/.config/p/a+b")),
         "--user-data-dir=/home/u/\\.config/p/a\\+b( |$)"
     );
+}
+
+#[test]
+fn parse_disabled_tools_splits_on_commas_and_whitespace() {
+    assert_eq!(
+        parse_disabled_tools(" take_screenshot, performance_*\nlighthouse_audit,,take_screenshot ")
+            .unwrap(),
+        vec!["take_screenshot", "performance_*", "lighthouse_audit"]
+    );
+    assert!(parse_disabled_tools("").unwrap().is_empty());
+    assert!(parse_disabled_tools(" , ").unwrap().is_empty());
+    assert_eq!(parse_disabled_tools("*").unwrap(), vec!["*"]);
+    assert!(parse_disabled_tools("take_*shot").is_err());
+    assert!(parse_disabled_tools("*take").is_err());
+    assert!(parse_disabled_tools("take.screenshot").is_err());
+}
+
+#[test]
+fn disabled_tool_patterns_match_exact_names_and_prefixes() {
+    assert!(pattern_matches("take_screenshot", "take_screenshot"));
+    assert!(!pattern_matches("take_screenshot", "take_screenshot_x"));
+    assert!(!pattern_matches("take_screenshot", "take_snapshot"));
+    assert!(pattern_matches("performance_*", "performance_start_trace"));
+    assert!(!pattern_matches("performance_*", "performance"));
+    assert!(pattern_matches("*", "anything"));
+}
+
+#[test]
+fn disabled_tools_env_overrides_config_and_config_overrides_default() {
+    let default = DisabledTools::resolve(None, None);
+    assert_eq!(default.patterns, vec!["take_screenshot"]);
+    assert_eq!(default.source, DisabledToolsSource::Default);
+
+    let config = DisabledTools::resolve(None, Some("click"));
+    assert_eq!(config.patterns, vec!["click"]);
+    assert_eq!(config.source, DisabledToolsSource::Config);
+
+    let config_empty = DisabledTools::resolve(None, Some(""));
+    assert!(config_empty.patterns.is_empty());
+    assert!(!config_empty.is_disabled("take_screenshot"));
+
+    let env = DisabledTools::resolve(Some(""), Some("click"));
+    assert!(env.patterns.is_empty());
+    assert_eq!(env.source, DisabledToolsSource::Env);
+
+    // An invalid environment value is ignored with a warning.
+    let invalid_env = DisabledTools::resolve(Some("a*b"), Some("click"));
+    assert_eq!(invalid_env.source, DisabledToolsSource::Config);
+}
+
+#[test]
+fn disabled_tool_error_names_the_replacement_only_when_it_is_enabled() {
+    let disabled = DisabledTools::resolve(None, Some("take_screenshot"));
+    let message = disabled.call_error("take_screenshot", "conao3");
+    assert!(message.contains("profile conao3"), "{message}");
+    assert!(message.contains("Use screenshot_quiet"), "{message}");
+    assert!(
+        message.contains("CHROME_DEVTOOLS_DISABLED_TOOLS"),
+        "{message}"
+    );
+    assert!(!message.contains("Execution context was destroyed"));
+
+    let both = DisabledTools::resolve(None, Some("take_screenshot,screenshot_*"));
+    assert!(!both.call_error("take_screenshot", "p").contains("Use "));
+
+    let other = DisabledTools::resolve(None, Some("take_snapshot"));
+    assert!(!other.call_error("take_snapshot", "p").contains("Use "));
+}
+
+#[test]
+fn disabled_tools_filter_tools_list_and_report_unmatched_patterns() {
+    let disabled = DisabledTools::resolve(None, Some("take_*,goto,missing"));
+    let line = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"take_snapshot"},{"name":"take_screenshot"},{"name":"click"},{"name":"goto"}]}}"#;
+    let filtered = disabled.filter_tools_list(line);
+    assert_eq!(tool_names(&filtered), vec!["click"]);
+    let names = tool_names(line);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(disabled.unmatched(&names), vec!["missing"]);
+    let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"x"}}"#;
+    assert_eq!(disabled.filter_tools_list(error), error);
+}
+
+#[test]
+fn parse_config_reads_disabled_tools_and_rejects_invalid_entries() {
+    let config =
+        parse_config("[[profiles]]\nname = \"p\"\ndisabled_tools = \"take_screenshot, perf*\"\n")
+            .unwrap();
+    assert_eq!(
+        config.profiles[0].disabled_tools.as_deref(),
+        Some("take_screenshot, perf*")
+    );
+    assert!(
+        parse_config("[[profiles]]\nname = \"p\"\n")
+            .unwrap()
+            .profiles[0]
+            .disabled_tools
+            .is_none()
+    );
+    let error = parse_config("[[profiles]]\nname = \"p\"\ndisabled_tools = \"a*b\"\n").unwrap_err();
+    assert!(error.contains("line 3"), "{error}");
 }

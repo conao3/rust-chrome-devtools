@@ -10,6 +10,7 @@ mod grammar;
 mod lock;
 mod output;
 mod router;
+mod tool_filter;
 
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,7 @@ use crate::daemon::{
     current_port, daemon_mcp_command, ensure_chrome, initialize_daemon_mcp, is_devtools_ready,
     record_daemon_respawn, terminate_child,
 };
+use crate::tool_filter::{DisabledTools, called_tool, tool_names};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -1802,13 +1803,15 @@ fn native_tool_defs() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "screenshot_quiet",
-            "description": "Daemon-native: capture the visible viewport of the session page directly with CDP, without selecting or foregrounding the page and without entering the MCP tool queue.",
+            "description": "Daemon-native: capture the session page directly with CDP (the visible viewport by default, the whole page with fullPage, or one element with selector), without selecting or foregrounding the page and without entering the MCP tool queue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filePath": {"type": "string", "description": "absolute output path under HOME or the OS temp directory"},
                     "format": {"type": "string", "enum": ["png", "jpeg", "webp"], "description": "default png"},
-                    "quality": {"type": "number", "description": "JPEG/WebP quality from 0 to 100"}
+                    "quality": {"type": "number", "description": "JPEG/WebP quality from 0 to 100"},
+                    "fullPage": {"type": "boolean", "description": "capture the whole scrollable page instead of the viewport"},
+                    "selector": {"type": "string", "description": "CSS selector (top document) of the element to capture; mutually exclusive with fullPage"}
                 },
                 "required": ["filePath"]
             }
@@ -1951,6 +1954,47 @@ fn inject_native_tool_defs(line: &str) -> String {
     value.to_string()
 }
 
+/// Logs, once per daemon, the `disabled_tools` patterns that match no tool in `tools/list`.
+fn log_unmatched_disabled_tools(disabled: &DisabledTools, tools_list_line: &str) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    let names = tool_names(tools_list_line);
+    if names.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let unmatched = disabled.unmatched(&names);
+    if unmatched.is_empty() {
+        return;
+    }
+    LOGGED.call_once(|| {
+        eprintln!(
+            "warning: disabled_tools entries match no tool: {}",
+            unmatched.join(",")
+        );
+    });
+}
+
+/// The daemon's answer to a client `tools/call` of a disabled tool, or `None` when `line` is not
+/// one.
+fn disabled_tool_response(profile: &Profile, line: &str) -> Option<Vec<String>> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let tool = called_tool(&value)?;
+    let disabled = DisabledTools::for_profile(profile);
+    if !disabled.is_disabled(tool) {
+        return None;
+    }
+    eprintln!("disabled_tool_call tool={tool}");
+    // A call without an id is a notification: refuse it without an answer.
+    let Some(id) = value.get("id").cloned() else {
+        return Some(Vec::new());
+    };
+    Some(native_tool_response(
+        id,
+        disabled.call_error(tool, &profile.name),
+        true,
+    ))
+}
+
 fn native_tool_response(id: serde_json::Value, text: String, is_error: bool) -> Vec<String> {
     let mut result = serde_json::json!({
         "content": [{"type": "text", "text": text}]
@@ -2047,12 +2091,26 @@ fn run_native_tool(
                 return Err("screenshot_quiet format must be png, jpeg, or webp".into());
             }
             let quality = arguments.get("quality").and_then(|value| value.as_u64());
+            let full_page = arguments
+                .get("fullPage")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let selector = arguments.get("selector").and_then(|value| value.as_str());
+            let area = match (full_page, selector) {
+                (true, Some(_)) => {
+                    return Err("screenshot_quiet takes fullPage or selector, not both".into());
+                }
+                (true, None) => cdp::ScreenshotArea::FullPage,
+                (false, Some(selector)) => cdp::ScreenshotArea::Selector(selector),
+                (false, None) => cdp::ScreenshotArea::Viewport,
+            };
             let output = cdp::screenshot_quiet(
                 port,
                 target_id,
                 std::path::Path::new(file_path),
                 format,
                 quality,
+                area,
             )?;
             Ok(format!("saved screenshot to {}", output.display()))
         }
@@ -2821,6 +2879,9 @@ fn route_request(
         if let Some(last) = lines.last_mut() {
             *last = strip_page_id_schema(last);
             *last = inject_native_tool_defs(last);
+            let disabled = DisabledTools::for_profile(profile);
+            log_unmatched_disabled_tools(&disabled, last);
+            *last = disabled.filter_tools_list(last);
         }
         return Ok(lines);
     }
@@ -3371,6 +3432,25 @@ pub(crate) fn handle_daemon_client(
         }
 
         let forwarded = sanitize_outgoing_request(line);
+        // A disabled tool is refused before anything else, so it never reaches MCP or the
+        // daemon-native path, whichever session (if any) the client has bound.
+        if json_has_method(&forwarded, "tools/call") {
+            if let Some(lines) = disabled_tool_response(profile, &forwarded) {
+                drop(upload_file_log_for_line(&forwarded, bound.id.as_deref()));
+                for response_line in lines {
+                    stream
+                        .write_all(response_line.as_bytes())
+                        .and_then(|_| stream.write_all(b"\n"))
+                        .and_then(|_| stream.flush())
+                        .map_err(|error| {
+                            DaemonError::Client(format!(
+                                "failed to write daemon client response: {error}"
+                            ))
+                        })?;
+                }
+                continue;
+            }
+        }
         if bound.id.is_none() && !json_has_method(&forwarded, "tools/list") {
             // An upload_file refused here still gets its start and end lines.
             drop(upload_file_log_for_line(&forwarded, None));
@@ -3566,6 +3646,7 @@ pub(crate) fn handle_control_command(
     };
     match head {
         "status" => {
+            let disabled = DisabledTools::for_profile(profile);
             let snapshot = lock_sessions(sessions)?.list();
             let diagnostics = router.diagnostics_snapshot();
             let count = snapshot.len();
@@ -3578,12 +3659,14 @@ pub(crate) fn handle_control_command(
             write_control_line(
                 stream,
                 &format!(
-                    "daemon=ready version={} sessions={count} active_sessions={active} pages={pages} queued_mcp_requests={} max_control_latency_ms={} max_forward_latency_ms={} diagnostic_window_secs={} mcp_port={mcp_port}",
+                    "daemon=ready version={} sessions={count} active_sessions={active} pages={pages} queued_mcp_requests={} max_control_latency_ms={} max_forward_latency_ms={} diagnostic_window_secs={} mcp_port={mcp_port} disabled_tools_source={} disabled_tools={}",
                     env!("CARGO_PKG_VERSION"),
                     router.queued_requests(),
                     diagnostics.max_control_latency_ms,
                     diagnostics.max_forward_latency_ms,
                     diagnostics.window_secs,
+                    disabled.source.label(),
+                    disabled.joined(),
                     mcp_port = current_port(profile).unwrap_or_default()
                 ),
             )?;

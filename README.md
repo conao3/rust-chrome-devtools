@@ -4,7 +4,7 @@
 
 <p align="center"><a href="https://github.com/conao3/rust-chrome-devtools/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-chrome-devtools/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://github.com/conao3/rust-chrome-devtools/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-chrome-devtools" alt="Latest tag"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-chrome-devtools" alt="License"></a> <a href="https://github.com/conao3/rust-chrome-devtools/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-chrome-devtools?style=flat" alt="GitHub stars"></a></p>
 
-<p align="center"><a href="#agent-skill-installation">Agent Skill Installation</a> | <a href="#configuration">Configuration</a> | <a href="#commands">Commands</a> | <a href="#development">Development</a> | <a href="#release">Release</a></p>
+<p align="center"><a href="#agent-skill-installation">Agent Skill Installation</a> | <a href="#configuration">Configuration</a> | <a href="#disabled-tools">Disabled tools</a> | <a href="#commands">Commands</a> | <a href="#development">Development</a> | <a href="#release">Release</a></p>
 
 <h1>chrome-devtools</h1>
 
@@ -72,6 +72,7 @@ name = "default"
 name = "conao3"
 user_data_dir = "~/.config/chrome-devtools/profiles/conao3"
 wayland_display = "/run/user/1000/sellaite-chrome/wayland-0"
+disabled_tools = "take_screenshot, performance_*"
 ```
 
 Profile keys:
@@ -79,6 +80,7 @@ Profile keys:
 - `name` (required): the profile name passed to `--profile`.
 - `user_data_dir`: Chrome's user data directory. `~/` is expanded. Default: `~/.config/chrome-devtools/profiles/<name>`.
 - `wayland_display`: absolute path of a Wayland compositor socket, such as a headless sway desktop. `~/` is expanded. When set, every Chrome the CLI launches for the profile gets `WAYLAND_DISPLAY=<path>`, runs without `DISPLAY` and with `--ozone-platform=wayland` (after any `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`), so its windows open on that desktop and never on the screen of the shell that ran the command. `XDG_RUNTIME_DIR` and the D-Bus address stay as they are, so the keyring and 1Password keep working. If the socket does not exist when Chrome has to be launched, the command fails with `wayland_display <path> of profile <name> does not exist; the systemd user unit sellaite-chrome-desktop must be running ...` instead of falling back to `DISPLAY`; `daemon start-daemon` checks this before it starts the daemon. A Chrome that is already running for the profile is reused as it is, so after adding the key stop the daemon and the profile (`daemon stop-daemon`, then `profile stop-profile`) once. `profile list-profiles` and `profile get-profile-status` show the value as `WaylandDisplay`.
+- `disabled_tools`: tools the profile's daemon hides from its clients, as one string of names separated by commas or whitespace. A name ending in `*` matches every tool that starts with the rest, and `*` alone matches every tool. Default when the key is missing: `take_screenshot`. `""` disables nothing. See Disabled tools.
 
 The deprecated `port` key is ignored with a warning; any other key is rejected with `unknown profile key`.
 
@@ -92,6 +94,7 @@ Environment overrides:
 - `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`: `daemon get-daemon-status` latency window. Default: `600`.
 - `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`: extra whitespace-separated flags appended to the Chrome command line at launch.
 - `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`: request timeout for heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`). Default: `300`.
+- `CHROME_DEVTOOLS_DISABLED_TOOLS`: replaces the profile's `disabled_tools` in the daemon, in the same syntax. Set but empty, it disables nothing. The daemon reads it from its own environment, so it applies only to a daemon started with it (`daemon start-daemon`, or the first command that starts the daemon); setting it on a client of a running daemon has no effect.
 
 Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size — pages with 100k+ nodes can take minutes. Timing out early does not help: chrome-devtools-mcp does not abort a cancelled tool call and holds its internal tool mutex until the call finishes, so subsequent tools of the same daemon queue behind it anyway. That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
 
@@ -121,12 +124,26 @@ While that window is open, every command (`session create-session`, `mcp run-bat
 
 `profile get-profile-status` reports `Display` (`sellaite`, `host`, or `null` while Chrome is not running), `SellaiteDesktopId` (the on-demand desktop, else `null`) and `WaylandDisplay` (the socket Chrome uses, or the configured `wayland_display`). A `<profile>.sellaite.json` whose supervisor is gone is removed when the status is read.
 
+## Disabled tools
+
+The daemon can hide tools of the chrome-devtools-mcp tool set and of its own from the agents that use it. A disabled tool is missing from `tools/list` (and `mcp list-tools`), and a `tools/call` of it, through `mcp forward-requests` or as a `mcp run-batch` step, is answered by the daemon without reaching MCP: the result has `isError: true` and a text that names the tool, the active list and its source, and the replacement when there is one (`take_screenshot` → `screenshot_quiet`, `navigate_page` → `goto`, `click` → `click_selector` / `click_at`, `close_page` → `close_page_quiet`, `upload_file` → `set_file_input`, `type_text` → `type_into`; a replacement that is disabled itself is not named). A batch step for a disabled tool is a failed step, so `--fail-fast` stops there.
+
+Agents pick tools from `tools/list`, whatever the documentation recommends. Removing a tool from the list is the only reliable way to keep them away from it.
+
+- The list comes from `CHROME_DEVTOOLS_DISABLED_TOOLS` in the daemon's environment when that is set, else from the profile's `disabled_tools`, else from the default (`take_screenshot`). `daemon get-daemon-status` shows the active list as `DisabledTools` and where it came from as `DisabledToolsSource` (`env`, `config` or `default`). A change takes effect when the daemon restarts.
+- Matching is exact or, for an entry ending in `*`, by prefix. An entry with `*` anywhere else, or with characters other than letters, digits, `_` and `-`, makes the config invalid (`invalid disabled_tools entry`); in the environment variable it is ignored with a warning in the daemon log.
+- Names that match no tool (a typo, a tool this chrome-devtools-mcp version lacks) are not an error. The daemon logs `warning: disabled_tools entries match no tool: <names>` once, at the first `tools/list`.
+- The check applies only to calls from clients. The daemon's own MCP calls (opening a session's tab with `new_page`, pinning it with `evaluate_script`, closing it, the liveness probe) keep working whatever the list says.
+- `mcp forward-direct-requests` and `mcp list-direct-tools` without a running daemon talk to a private MCP process and are not filtered.
+
+Why `take_screenshot` is disabled by default: chrome-devtools-mcp runs one tool at a time behind a single mutex, and `take_screenshot` waits for the page to settle before it captures. On a busy page it can hold the mutex for minutes (it gets the 300-second heavy-tool deadline), it does not stop when the client times out, and every tool call of every session on the profile queues behind it (`QueuedMcpRequests` in `daemon get-daemon-status`). `screenshot_quiet` captures through CDP on the session's own tab without entering that queue, and covers the same uses: the viewport by default, the whole page with `fullPage: true`, one element with `selector`. Agents kept choosing `take_screenshot` while the documentation pointed to `screenshot_quiet`, so the default removes it. The other heavy tools stay enabled: `take_snapshot` is the only source of the uids that `click` and `fill` take, and `performance_*` has no daemon-native replacement.
+
 ## Daemon-native tools
 
 Besides forwarding the chrome-devtools-mcp tool set, the daemon implements tools of its own directly over CDP (they are listed in `tools/list` and called like any MCP tool). They run on the session's page without the MCP process, so they keep working while a heavy MCP tool is in flight and never trigger an accessibility snapshot:
 
 - `goto {url, waitSelector?, waitExpression?, timeout?, interval?}`: navigate the session page without foregrounding Chrome and wait in the same call. With no explicit wait condition it waits for `document.readyState === 'complete'`. A wait that times out reports the current URL, title, `readyState` and the condition's value.
-- `screenshot_quiet {filePath, format?, quality?}`: capture the visible viewport directly with `Page.captureScreenshot`, bypassing the MCP queue and leaving the user's active tab alone. `filePath` must be absolute and under `$HOME` or the OS temp directory.
+- `screenshot_quiet {filePath, format?, quality?, fullPage?, selector?}`: capture the session page directly with `Page.captureScreenshot`, bypassing the MCP queue and leaving the user's active tab alone. By default it captures the visible viewport; `fullPage: true` captures the whole scrollable page and `selector` the border box of the first element that matches a CSS selector of the top document (no `>>>`). `fullPage` and `selector` are mutually exclusive. `filePath` must be absolute and under `$HOME` or the OS temp directory.
 - `wait_for_js {expression | selector, timeout?, interval?}`: poll a JS expression (or CSS selector) until truthy — replaces fixed sleeps for SPA waits.
 - `click_selector {selector}`: scroll the first match into view and click its center. Inside iframes the click point is translated to the top frame's viewport.
 - `click_text {text, exact?, index?}`: click a visible clickable element (link, button, input, ...) chosen by its visible text or aria-label, resolved in the page at call time, so no snapshot uid is needed. Top frame only; for elements inside iframes use `click_selector`. When several elements match, the error lists them with the numbers `list_clickables` shows; pass `index` to pick one.
@@ -189,7 +206,7 @@ Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax or 
 
 `mcp forward-requests` binds the given session, forwards stdin JSON-RPC lines to the daemon-owned `chrome-devtools-mcp` process, and streams the JSON-RPC responses to stdout as they arrive (`--output` does not apply to the stream). The session is held for the lifetime of this invocation; other clients can use control commands while the bind is active, and another MCP bind waits up to `CHROME_DEVTOOLS_BIND_TIMEOUT_SECS`. Activity refreshes the session's idle timer.
 
-`daemon get-daemon-status` without `--profile` prints `{"Daemons": [...]}` with the status of every profile in the config file. The status includes `QueuedMcpRequests`, `MaxControlLatencyMs`, and `MaxForwardLatencyMs` for the recent diagnostic window, `Chrome` (`ready`, `unreachable` or `unknown`) with `ChromePort`, and `Respawns`, `AbnormalExits` and `LastEvent` from the health file. The default window is 600 seconds and can be changed with `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`. When Chrome is `unreachable`, restart the daemon to reattach it.
+`daemon get-daemon-status` without `--profile` prints `{"Daemons": [...]}` with the status of every profile in the config file. The status includes `QueuedMcpRequests`, `MaxControlLatencyMs`, and `MaxForwardLatencyMs` for the recent diagnostic window, `Chrome` (`ready`, `unreachable` or `unknown`) with `ChromePort`, `DisabledTools` and `DisabledToolsSource` (see Disabled tools), and `Respawns`, `AbnormalExits` and `LastEvent` from the health file. The default window is 600 seconds and can be changed with `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`. When Chrome is `unreachable`, restart the daemon to reattach it.
 
 `upload_file` uses `chrome-devtools-mcp`. When MCP reports that direct upload and file chooser triggering both failed, the daemon returns that error with a hint to use `set_file_input` with a CSS selector; the Chrome DevTools Protocol fallback is off by default and runs only when `CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK=1` is set in the daemon environment (logging `upload_file_fallback`).
 
