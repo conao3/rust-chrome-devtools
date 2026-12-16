@@ -78,7 +78,7 @@ disabled_tools = "take_screenshot, lighthouse_audit, take_heapsnapshot, screenca
 
 Profile keys:
 
-- `name` (required): the profile name passed to `--profile`.
+- `name` (required): the profile name passed to `--profile`. Use one nonempty filename, not `.` or `..`, with no slash, backslash, control characters, or leading/trailing whitespace. Runtime filenames replace everything except ASCII letters, digits, hyphens and underscores with underscores; two profiles in the same configuration cannot have the same runtime name (case-insensitive on macOS).
 - `user_data_dir`: Chrome's user data directory. `~/` is expanded. Default: `~/.config/chrome-devtools/profiles/<name>`.
 - `wayland_display`: absolute path of a Wayland compositor socket, such as a headless sway desktop. `~/` is expanded. When set, every Chrome the CLI launches for the profile gets `WAYLAND_DISPLAY=<path>`, runs without `DISPLAY` and with `--ozone-platform=wayland` (after any `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`), so its windows open on that desktop and never on the screen of the shell that ran the command. `XDG_RUNTIME_DIR` and the D-Bus address stay as they are, so the keyring and 1Password keep working. If the socket does not exist when Chrome has to be launched, the command fails with `wayland_display <path> of profile <name> does not exist; the systemd user unit sellaite-chrome-desktop must be running ...` instead of falling back to `DISPLAY`; `daemon start-daemon` checks this before it starts the daemon. A Chrome that is already running for the profile is reused as it is, so after adding the key stop the daemon and the profile (`daemon stop-daemon`, then `profile stop-profile`) once. `profile list-profiles` and `profile get-profile-status` show the value as `WaylandDisplay`.
 - `disabled_tools`: tools the profile's daemon hides from its clients, as one string of names separated by commas or whitespace. A name ending in `*` matches every tool that starts with the rest, and `*` alone matches every tool. Default when the key is missing: `take_screenshot`, `lighthouse_audit`, `take_heapsnapshot`, `performance_*`, `screencast_*`, `wait_for`, `resize_page`, `open_devtools`, `reveal_in_devtools`. `""` disables nothing. See Disabled tools.
@@ -216,6 +216,7 @@ chrome-devtools daemon get-daemon-status [--profile default]
 chrome-devtools daemon stop-daemon --profile default [--force]
 chrome-devtools profile list-profiles
 chrome-devtools profile get-profile-status --profile default
+chrome-devtools profile doctor [--profile default]
 chrome-devtools profile start-profile --profile default [--display auto|sellaite|host] [--force]
 chrome-devtools profile new-tab --profile default [--url <url>]
 chrome-devtools profile stop-profile --profile default [--force]
@@ -223,13 +224,21 @@ chrome-devtools profile stop-profile --profile default [--force]
 
 Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax or parameter error (including an invalid step), `254` an error on the target side (unknown profile, unknown or busy session, a refused stop, an MCP error that stopped a batch), `255` any other failure.
 
+Use `profile doctor` to inspect runtime files without connecting to Chrome or the daemon, starting anything, or changing files. It reports a `Profiles` array (all configured profiles by default, or only the named profile). If there is no config yet, it inspects the implicit `default` profile without creating it. The records are:
+
+- `DaemonPid` and `ProfileLock`: `pid-present` if the recorded PID exists, or `stale` if it does not. An existing PID is not proof of ownership; the OS may have reused it.
+- `DevToolsPort`: `recorded` if a valid port is saved. The command does not check whether anything answers there.
+- `DaemonSocket`: `present` if the socket file exists. The command does not open a connection to check it.
+
+Each record includes its `Path` and may instead say `missing`, `invalid`, `unexpected-type` or `unreadable`. These are diagnostic results, not command failures. For live endpoint checks use `profile get-profile-status` or `daemon get-daemon-status`. If a daemon does not answer its control socket, `stop-daemon` will not signal a process based on a PID file. A subsequent daemon start clears stale PID and socket files after acquiring the profile lock. A dead PID in a lock file is reclaimed during the next lock acquisition; do not remove the adjacent `.lock.guard` file while clients may use it.
+
 `session create-session` starts the profile daemon when needed and mints a new in-memory session id. The session expires after 2 hours of inactivity (at least 24 hours when it owns no tab; the daemon reads `CHROME_DEVTOOLS_SESSION_IDLE_TTL_SECS`) or when the daemon stops. Output looks like `{"SessionId": "sess-xxxxxxxxxxxxxxxx", "Created": <ts>, "LastUsed": <ts>, "Owned": false, ...}`; take the id with `jq -r .SessionId`.
 
 `session list-sessions` prints `{"Sessions": [...]}` with one object per active session (`Profile`, `SessionId`, `Owned`, `OwnerPid`, `Page`, `PageUrl`, `TargetId`, ...). Without `--profile` it lists the sessions of every profile in the config file. `session close-session` drops the named session when it is idle and answers right away; the daemon then closes its daemon-created page when Chrome has another tab, and `list_pages`, `new_page`, `select_page` and `close_page` calls made after the answer see the page closed.
 
 `mcp list-tools` starts the profile daemon when needed, queries `tools/list` through that daemon, and prints `{"Tools": [...]}` with the MCP tool objects as MCP returns them.
 
-`mcp forward-requests` binds the given session, forwards stdin JSON-RPC lines to the daemon-owned `chrome-devtools-mcp` process, and streams the JSON-RPC responses to stdout as they arrive (`--output` does not apply to the stream). The session is held for the lifetime of this invocation, and when the invocation dies mid-request, until chrome-devtools-mcp answers that request (`session in use` says when its holder has exited); other clients can use control commands while the bind is active, and another MCP bind waits up to `CHROME_DEVTOOLS_BIND_TIMEOUT_SECS`. Activity refreshes the session's idle timer.
+`mcp forward-requests` binds the given session, forwards stdin JSON-RPC lines to the daemon-owned `chrome-devtools-mcp` process, and streams the JSON-RPC responses to stdout as they arrive (`--output` does not apply to the stream). Closing stdin sends EOF to the daemon and still lets the CLI drain responses. If the daemon closes first, the CLI exits even when stdin is still open. The session is held for the lifetime of this invocation, and when the invocation dies mid-request, until chrome-devtools-mcp answers that request (`session in use` says when its holder has exited); other clients can use control commands while the bind is active, and another MCP bind waits up to `CHROME_DEVTOOLS_BIND_TIMEOUT_SECS`. Activity refreshes the session's idle timer.
 
 `daemon get-daemon-status` without `--profile` prints `{"Daemons": [...]}` with the status of every profile in the config file. The status includes `McpRequestsInFlight`, `MaxControlLatencyMs`, and `MaxForwardLatencyMs` for the recent diagnostic window, `Chrome` (`ready`, `unreachable` or `unknown`) with `ChromePort`, `DisabledTools` and `DisabledToolsSource` (see Disabled tools), and `Respawns`, `AbnormalExits` and `LastEvent` from the health file. The default window is 600 seconds and can be changed with `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`. When Chrome is `unreachable`, restart the daemon to reattach it.
 

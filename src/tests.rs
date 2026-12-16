@@ -111,6 +111,38 @@ fn parse_config_rejects_unknown_key() {
 }
 
 #[test]
+fn parse_config_rejects_unsafe_names_and_runtime_aliases() {
+    for name in [
+        "",
+        ".",
+        "..",
+        "../other",
+        "/absolute",
+        r"other\\local",
+        r"line\nbreak",
+        " name",
+    ] {
+        let input = format!("[[profiles]]\nname = \"{name}\"\n");
+        let error = parse_config(&input).unwrap_err();
+        assert!(error.contains("line 2: invalid profile name"), "{error}");
+    }
+
+    let input = "[[profiles]]\nname = \"work.v2\"\n[[profiles]]\nname = \"work_v2\"\n";
+    let error = parse_config(input).unwrap_err();
+    assert!(error.contains("same runtime filename"), "{error}");
+    assert!(parse_config("[[profiles]]\nname = \"work.v2\"\n").is_ok());
+}
+
+#[test]
+fn runtime_records_reject_zero_and_out_of_range_values() {
+    assert_eq!(parse_lock_pid("pid=0\n"), None);
+    assert_eq!(parse_lock_pid("pid=2147483648\n"), None);
+    assert_eq!(parse_runtime_port("0"), None);
+    assert_eq!(parse_runtime_port("65536"), None);
+    assert_eq!(parse_runtime_port(" 65535\n"), Some(65535));
+}
+
+#[test]
 fn parse_toml_string_handles_escapes() {
     assert_eq!(
         parse_toml_string("\"line\\nbreak\"", 1).unwrap(),

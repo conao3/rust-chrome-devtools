@@ -109,7 +109,11 @@ pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, us
 pub(crate) fn read_runtime_port(profile: &Profile) -> Option<u16> {
     let path = daemon_port_path(profile).ok()?;
     let raw = fs::read_to_string(path).ok()?;
-    raw.trim().parse().ok()
+    parse_runtime_port(&raw)
+}
+
+pub(crate) fn parse_runtime_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|port| *port != 0)
 }
 
 pub(crate) fn write_runtime_port(profile: &Profile, port: u16) -> Result<(), String> {
@@ -143,7 +147,6 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
     let dir = daemon_dir()?;
     fs::create_dir_all(&dir)
         .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
-    cleanup_stale_daemon_files(profile)?;
 
     let current_exe = env::current_exe()
         .map_err(|error| format!("failed to locate current executable: {error}"))?;
@@ -185,9 +188,10 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         }
         if started.elapsed() >= DAEMON_READY_TIMEOUT {
             break Some(format!(
-                "daemon did not become ready within {} seconds; log={}",
+                "daemon did not become ready within {} seconds; daemon log {}:\n{}",
                 DAEMON_READY_TIMEOUT.as_secs(),
-                log_path.display()
+                log_path.display(),
+                log_tail(&log_path, 30)
             ));
         }
         thread::sleep(Duration::from_millis(100));
@@ -223,8 +227,20 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         })?;
     }
 
-    let mcp_runtime = start_mcp_runtime(profile, 0)?;
+    // Runtime records are owned by the holder of the profile lock. In particular, a
+    // second start/stop command must not unlink the socket while a new daemon binds it.
     let runtime = DaemonRuntimeGuard::new(socket_path.clone(), pid_path.clone());
+    match fs::remove_file(&pid_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "failed to remove stale PID record {}: {error}",
+                pid_path.display()
+            ));
+        }
+    }
+    let mcp_runtime = start_mcp_runtime(profile, 0)?;
     let sessions: SharedSessions =
         Arc::new((Mutex::new(SessionRegistry::default()), Condvar::new()));
     let router = RouterHandle::start(profile.clone(), mcp_runtime, Arc::clone(&sessions));
@@ -356,14 +372,14 @@ pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> crate::error::
     bind_session(&mut stream, &mut daemon_reader, session_id, &profile.name)
         .map_err(crate::error::target)?;
 
-    let stdin_to_daemon = thread::spawn(move || -> Result<(), String> {
+    let (input_finished, input_result) = mpsc::channel();
+    thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
-        std::io::copy(&mut stdin, &mut stream)
-            .map_err(|error| format!("failed to send daemon request: {error}"))?;
-        stream
-            .shutdown(Shutdown::Write)
-            .map_err(|error| format!("failed to close daemon request stream: {error}"))?;
-        Ok(())
+        let result = std::io::copy(&mut stdin, &mut stream)
+            .map_err(|error| format!("failed to send daemon request: {error}"));
+        // Publish the result before EOF can make the peer close its response stream.
+        let _ = input_finished.send(result);
+        let _ = stream.shutdown(Shutdown::Write);
     });
 
     let mut stdout = std::io::stdout().lock();
@@ -382,9 +398,11 @@ pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> crate::error::
             .map_err(|error| format!("failed to write stdout: {error}"))?;
     }
 
-    stdin_to_daemon
-        .join()
-        .map_err(|_| "stdin forwarding thread panicked".to_string())??;
+    // If the daemon closes first, stdin can still be held open by the caller. Do
+    // not wait for its reader: this streaming command exits the CLI process now.
+    if let Ok(result) = input_result.try_recv() {
+        result?;
+    }
     Ok(())
 }
 
@@ -523,16 +541,15 @@ pub(crate) fn stop_daemon(profile: &Profile, force: bool) -> Result<DaemonStop, 
     }
 
     let pid_path = daemon_pid_path(profile)?;
-    if let Some(pid) = read_pid_file(&pid_path) {
-        let status = Command::new("kill")
-            .arg(pid.to_string())
-            .status()
-            .map_err(|error| format!("failed to run kill: {error}"))?;
-        if !status.success() {
-            return Err(format!("kill exited with {status}"));
-        }
+    if let Some(pid) = read_pid_file(&pid_path).filter(|pid| process_exists(*pid)) {
+        // A numeric PID in a stale file may have been reused for an unrelated process.
+        // Only a daemon that answers on its control socket can be stopped here.
+        return Ok(DaemonStop::Refused(format!(
+            "daemon for profile {} is not responding; will not signal unverified PID {pid} from {}; inspect the local records with 'chrome-devtools profile doctor'",
+            profile.name,
+            pid_path.display()
+        )));
     }
-    cleanup_stale_daemon_files(profile)?;
     Ok(DaemonStop::Stopped)
 }
 
@@ -540,7 +557,6 @@ pub(crate) fn wait_for_daemon_stop(profile: &Profile, timeout: Duration) -> Resu
     let started = Instant::now();
     while started.elapsed() < timeout {
         if !is_daemon_ready(profile)? {
-            cleanup_stale_daemon_files(profile)?;
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
@@ -602,20 +618,7 @@ pub(crate) fn send_daemon_request(profile: &Profile, request: &str) -> Result<St
 }
 
 pub(crate) fn read_pid_file(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-pub(crate) fn cleanup_stale_daemon_files(profile: &Profile) -> Result<(), String> {
-    let pid_path = daemon_pid_path(profile)?;
-    if let Some(pid) = read_pid_file(&pid_path) {
-        if process_exists(pid) {
-            return Ok(());
-        }
-    }
-    let socket_path = daemon_socket_path(profile)?;
-    let _ = fs::remove_file(socket_path);
-    let _ = fs::remove_file(pid_path);
-    Ok(())
+    parse_pid(&fs::read_to_string(path).ok()?)
 }
 
 pub(crate) fn default_chrome_binary() -> String {
@@ -909,35 +912,36 @@ pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
         .spawn()
         .map_err(|error| format!("failed to run chrome-devtools-mcp: {error}"))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "failed to open chrome-devtools-mcp stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to open chrome-devtools-mcp stdout".to_string())?;
-    let mut reader = BufReader::new(stdout);
+    let result = (|| {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open chrome-devtools-mcp stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open chrome-devtools-mcp stdout".to_string())?;
+        let mut reader = BufReader::new(stdout);
 
-    write_json_line(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools","version":"0.1.0"}}}"#,
-    )?;
-    read_response(&mut reader, &mut stdin, 1)?;
+        write_json_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools","version":"0.1.0"}}}"#,
+        )?;
+        read_response(&mut reader, &mut stdin, 1)?;
 
-    write_json_line(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
-    )?;
-    write_json_line(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-    )?;
+        write_json_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        )?;
+        write_json_line(
+            &mut stdin,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        )?;
 
-    let tools = read_response(&mut reader, &mut stdin, 2)?;
-
+        read_response(&mut reader, &mut stdin, 2)
+    })();
     terminate_child(&mut child);
-    Ok(tools)
+    result
 }
 
 pub(crate) const DEFAULT_MCP_VERSION: &str = "1.16.0";

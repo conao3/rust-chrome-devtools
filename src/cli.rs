@@ -154,6 +154,8 @@ enum ProfileCommand {
     /// List the profiles defined in the config file
     #[command(name = "list-profiles")]
     List,
+    /// Inspect local runtime records without starting, connecting to, or changing a profile
+    Doctor(ProfileScopeArgs),
     /// Show whether the Chrome DevTools endpoint of the profile responds and which display Chrome is on
     #[command(name = "get-profile-status")]
     Status(ProfileArgs),
@@ -280,7 +282,8 @@ pub(crate) fn run() -> Result<()> {
         }
     };
 
-    let config = load_or_create_config()?;
+    let inspect_only = matches!(&cli.command, Command::Profile(ProfileCommand::Doctor(_)));
+    let config = load_config(!inspect_only)?;
     let (name, value, output_file) = dispatch(&config, cli.command)?;
     let rendered = output::render(
         &grammar::pascal_case(name),
@@ -340,9 +343,11 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
         }
         Command::Mcp(McpCommand::ForwardDirectRequests(args)) => {
             let profile = profile(config, &args.profile)?;
-            let _lock = acquire_profile_lock(&profile)?;
-            ensure_chrome(&profile)?;
-            exec_mcp(&profile)?;
+            {
+                let _lock = acquire_profile_lock(&profile)?;
+                ensure_chrome(&profile)?;
+                exec_mcp(&profile)?;
+            }
             std::process::exit(0);
         }
         Command::Daemon(DaemonCommand::Start(args)) => {
@@ -407,6 +412,14 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
                 })
                 .collect();
             done("list-profiles", json!({ "Profiles": profiles }))
+        }
+        Command::Profile(ProfileCommand::Doctor(args)) => {
+            let profiles = profiles_in_scope(config, args.profile.as_deref())?;
+            let records = profiles
+                .iter()
+                .map(crate::profile_diagnostics::inspect)
+                .collect::<Result<Vec<_>>>()?;
+            done("doctor", json!({ "Profiles": records }))
         }
         Command::Profile(ProfileCommand::Status(args)) => {
             let profile = profile(config, &args.profile)?;
@@ -583,6 +596,7 @@ fn start_profile_value(
 }
 
 fn profile(config: &Config, name: &str) -> Result<Profile> {
+    validate_profile_name(name).map_err(crate::error::parameter)?;
     find_profile(config, name).map_err(target)
 }
 

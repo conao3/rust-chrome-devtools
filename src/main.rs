@@ -10,6 +10,7 @@ mod grammar;
 mod lock;
 mod mcp;
 mod output;
+mod profile_diagnostics;
 mod router;
 mod tool_filter;
 

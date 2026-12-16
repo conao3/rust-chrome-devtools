@@ -35,14 +35,18 @@ pub(crate) const DEFAULT_PROFILE_USER_DATA_DIR: &str = "~/.config/chrome-devtool
 
 pub(crate) const PROFILE_USER_DATA_DIR_PREFIX: &str = "~/.config/chrome-devtools/profiles";
 
-pub(crate) fn load_or_create_config() -> Result<Config, String> {
+pub(crate) fn load_config(create_if_missing: bool) -> Result<Config, String> {
     let path = config_path()?;
-    if !path.exists() {
-        create_default_config(&path)?;
-    }
-
-    let content = fs::read_to_string(&path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                create_default_config(&path)?;
+            }
+            default_config_content()
+        }
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
     parse_config(&content).map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }
 
@@ -92,7 +96,12 @@ pub(crate) fn parse_config(content: &str) -> Result<Config, String> {
         let key = key.trim();
         let value = value.trim();
         match key {
-            "name" => profile.name = Some(parse_toml_string(value, line_number)?),
+            "name" => {
+                let name = parse_toml_string(value, line_number)?;
+                validate_profile_name(&name)
+                    .map_err(|error| format!("line {line_number}: {error}"))?;
+                profile.name = Some(name);
+            }
             "port" => {
                 eprintln!(
                     "warning: line {line_number}: 'port' is deprecated and ignored; the daemon now picks a free port automatically"
@@ -145,12 +154,41 @@ pub(crate) fn push_profile(
         return Err(format!("duplicate profile name: {name}"));
     }
 
+    let cache_key = crate::lock::safe_lock_name(&name);
+    if let Some(other) = profiles.iter().find(|profile| {
+        let other_key = crate::lock::safe_lock_name(&profile.name);
+        if cfg!(target_os = "macos") {
+            other_key.eq_ignore_ascii_case(&cache_key)
+        } else {
+            other_key == cache_key
+        }
+    }) {
+        return Err(format!(
+            "profile names {name:?} and {:?} use the same runtime filename {cache_key:?}",
+            other.name
+        ));
+    }
+
     profiles.push(Profile {
         name,
         user_data_dir,
         wayland_display: builder.wayland_display,
         disabled_tools: builder.disabled_tools,
     });
+    Ok(())
+}
+
+pub(crate) fn validate_profile_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.trim() != name
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "invalid profile name {name:?}; use a single nonempty filename without separators, control characters, or surrounding whitespace"
+        ));
+    }
     Ok(())
 }
 
