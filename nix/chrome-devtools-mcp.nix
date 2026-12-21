@@ -12,13 +12,13 @@ let
 in
 stdenvNoCC.mkDerivation rec {
   pname = "chrome-devtools-mcp";
-  version = "1.16.0";
+  version = "1.17.0";
 
   src = fetchzip {
     name = "${pname}-${version}.tgz";
     url = "https://registry.npmjs.org/${pname}/-/${pname}-${version}.tgz";
     extension = "tar.gz";
-    hash = "sha256-VeFe66iwIRPcJLBoTnj6T2Mj4oBHZ/FQT1rMqb4QeYE=";
+    hash = "sha256-e1rQfBjlCskSErZyNhObpNL/7b83WNnJCAcPfqhh4EQ=";
   };
 
   nativeBuildInputs = [ makeWrapper ];

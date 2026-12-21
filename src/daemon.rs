@@ -944,7 +944,7 @@ pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
     result
 }
 
-pub(crate) const DEFAULT_MCP_VERSION: &str = "1.16.0";
+pub(crate) const DEFAULT_MCP_VERSION: &str = "1.17.0";
 
 pub(crate) fn daemon_mcp_command(profile: &Profile) -> Command {
     let mut command = mcp_command(profile);
