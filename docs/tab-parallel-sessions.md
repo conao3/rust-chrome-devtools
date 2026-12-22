@@ -6,7 +6,7 @@ Several sessions stay active on the same Chrome profile at once. Each session ke
 
 ## Chrome DevTools MCP facts
 
-The daemon runs `chrome-devtools-mcp` 1.16.0 from the Nix package (`nix/chrome-devtools-mcp.nix`); the compiled server is under `out/Default/gen/src/` of the npm package.
+The daemon runs `chrome-devtools-mcp` 1.17.0 from the Nix package (`nix/chrome-devtools-mcp.nix`); the compiled server is under `out/Default/gen/src/` of the npm package.
 
 `--pageIdRouting` exposes `pageId` on page-scoped tools and routes a call by that page ID: `ToolHandler.js` resolves the page with `context.getPageById(pageId)` instead of `context.getSelectedMcpPage()`. `tools/list` shows the schema: every tool that runs on a page (`click`, `fill`, `navigate_page`, `take_snapshot`, `list_console_messages`, `evaluate_script`, ...) has a `pageId` argument. `close_page` and `select_page` also take `pageId`, as the page to act on.
 
