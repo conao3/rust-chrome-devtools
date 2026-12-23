@@ -4608,3 +4608,154 @@ fn upload_file_fallback_rejects_paths_outside_allowed_roots_and_socket_is_privat
         env.devtools[0].file_input_calls()
     );
 }
+
+#[test]
+fn hung_page_tool_with_live_probe_recovers_without_deadlocking_other_sessions() {
+    let mut env = TestEnv::new("asyncdeadlock");
+    env.mcp_request_timeout_secs = Some(1);
+    env.mcp_probe_timeout_secs = Some(1);
+    env.extra_env
+        .push(("FAKE_MCP_ASYNC_HANG_TOOL".to_string(), "click".to_string()));
+    env.extra_env.push((
+        "CHROME_DEVTOOLS_MCP_ABANDONED_TIMEOUT_SECS".to_string(),
+        "1".to_string(),
+    ));
+    env.extra_env.push((
+        "CHROME_DEVTOOLS_MCP_GATE_TIMEOUT_SECS".to_string(),
+        "2".to_string(),
+    ));
+    env.start_daemon();
+
+    let s1 = env.create_session();
+    let s2 = env.create_session();
+    let s3 = env.create_session();
+
+    let mut stream1 = env.connect();
+    bind_stream(&mut stream1, &s1);
+    let token = uid_token(&tool_call(
+        &mut stream1,
+        1,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+    let timed_out = tool_call(&mut stream1, 2, "click", serde_json::json!({"uid": token}));
+    assert!(
+        timed_out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("MCP request timed out"),
+        "expected timeout: {timed_out}"
+    );
+
+    let mut stream2 = env.connect();
+    bind_stream(&mut stream2, &s2);
+    let mut stream3 = env.connect();
+    bind_stream(&mut stream3, &s3);
+
+    let started = Instant::now();
+    let ctx_thread =
+        thread::spawn(move || tool_call(&mut stream2, 10, "list_pages", serde_json::json!({})));
+    let page_thread =
+        thread::spawn(move || tool_call(&mut stream3, 11, "take_snapshot", serde_json::json!({})));
+
+    let _ctx_res = ctx_thread.join().unwrap();
+    let _page_res = page_thread.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "queued calls took too long: {:?}",
+        started.elapsed()
+    );
+
+    env.wait_status_field_at_least("Respawns", 1);
+
+    let recovered = env.create_session();
+    let mut recovered_stream = env.connect();
+    bind_stream(&mut recovered_stream, &recovered);
+    let pages = tool_call(
+        &mut recovered_stream,
+        20,
+        "list_pages",
+        serde_json::json!({}),
+    );
+    assert!(
+        pages.get("result").is_some(),
+        "recovered list_pages: {pages}"
+    );
+}
+
+#[test]
+fn non_snapshot_tool_with_uid_query_preserves_snapshot_epoch_and_url() {
+    let mut env = TestEnv::new("uidquery");
+    env.extra_env.push((
+        "FAKE_MCP_SNAPSHOT_EXTRA".to_string(),
+        "url=\"https://example.test/?uid=2_button&tab=1\"".to_string(),
+    ));
+    env.extra_env.push((
+        "FAKE_MCP_NETWORK_BODY".to_string(),
+        "GET https://example.test/api?uid=999&uid=2_button 200\nuid=2_button logged".to_string(),
+    ));
+    env.start_daemon();
+
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+
+    let snap = tool_call(&mut stream, 1, "take_snapshot", serde_json::json!({}));
+    let snap_text = content_text(&snap);
+    assert!(
+        snap_text.contains("url=\"https://example.test/?uid=2_button&tab=1\""),
+        "snapshot URL must not be rewritten: {snap_text}"
+    );
+    let token = uid_token(&snap);
+
+    let net = tool_call(
+        &mut stream,
+        2,
+        "list_network_requests",
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        content_text(&net),
+        "GET https://example.test/api?uid=999&uid=2_button 200\nuid=2_button logged"
+    );
+
+    let click = tool_call(&mut stream, 3, "click", serde_json::json!({"uid": token}));
+    assert!(
+        content_text(&click).contains("clicked page=2"),
+        "expected original snapshot token to stay valid: {click}"
+    );
+}
+
+#[test]
+fn select_page_is_error_does_not_rebind_session() {
+    let mut env = TestEnv::new("selecterr");
+    env.start_daemon();
+
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+
+    let snap = tool_call(&mut stream, 1, "take_snapshot", serde_json::json!({}));
+    let token = uid_token(&snap);
+    let before = env.wait_session(&session, |state| state["Page"] == 2);
+    assert_eq!(before["Page"], 2);
+    assert_eq!(before["TargetId"], "FAKETARGET2");
+
+    let failed_select = tool_call(
+        &mut stream,
+        2,
+        "select_page",
+        serde_json::json!({"pageId": 999}),
+    );
+    assert_eq!(failed_select["result"]["isError"], serde_json::json!(true));
+
+    let after = env.wait_session(&session, |state| state["Page"] == 2);
+    assert_eq!(after["Page"], 2);
+    assert_eq!(after["TargetId"], "FAKETARGET2");
+
+    let click = tool_call(&mut stream, 3, "click", serde_json::json!({"uid": token}));
+    assert!(
+        content_text(&click).contains("clicked page=2"),
+        "click after failed select_page: {click}"
+    );
+}

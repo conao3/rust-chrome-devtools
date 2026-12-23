@@ -2162,3 +2162,263 @@ fn wrap_boolean_expression_and_click_text_guard_handle_comments_and_dom_shifts()
     );
     server.join().unwrap();
 }
+
+#[test]
+fn snapshot_uid_scanner_ignores_urls_quotes_and_non_snapshot_tokens() {
+    use crate::router::{
+        collect_text_uids, is_snapshot_raw_uid, replace_text_uids, should_rewrite_uid_response,
+    };
+
+    assert!(is_snapshot_raw_uid("1_0"));
+    assert!(is_snapshot_raw_uid("12_button_3"));
+    assert!(!is_snapshot_raw_uid("admin"));
+    assert!(!is_snapshot_raw_uid("999"));
+    assert!(!is_snapshot_raw_uid("_0"));
+    assert!(!is_snapshot_raw_uid("1_"));
+
+    assert!(should_rewrite_uid_response("take_snapshot", None));
+    assert!(should_rewrite_uid_response(
+        "click",
+        Some(&serde_json::json!({"uid": "u:a:1:1_0", "includeSnapshot": true}))
+    ));
+    assert!(!should_rewrite_uid_response(
+        "click",
+        Some(&serde_json::json!({"uid": "u:a:1:1_0", "includeSnapshot": false}))
+    ));
+    assert!(!should_rewrite_uid_response("list_network_requests", None));
+
+    let sample = concat!(
+        "uid=1_0 RootWebArea \"Home uid=1_0\" url=\"https://example.test/?uid=999&uid=1_0\"\n",
+        "  uid=1_1 link \"Profile uid=admin\" url=\"https://example.test/u?uid=1_1\"\n",
+        "snapshot page=2 uid=2_button uid=2_after\n",
+        "console: user_uid=1_0 query?uid=2_button&ok=1 uid=admin"
+    );
+    let mut collected = Vec::new();
+    collect_text_uids(sample, &mut collected);
+    assert_eq!(collected, vec!["1_0", "1_1", "2_button", "2_after"]);
+
+    let mut replacements = std::collections::HashMap::new();
+    replacements.insert("1_0".to_string(), "u:s:1:1_0".to_string());
+    replacements.insert("1_1".to_string(), "u:s:1:1_1".to_string());
+    replacements.insert("2_button".to_string(), "u:s:1:2_button".to_string());
+    replacements.insert("2_after".to_string(), "u:s:1:2_after".to_string());
+
+    let rewritten = replace_text_uids(sample, &replacements);
+    assert!(
+        rewritten.contains(
+            "uid=u:s:1:1_0 RootWebArea \"Home uid=1_0\" url=\"https://example.test/?uid=999&uid=1_0\""
+        ),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains(
+            "  uid=u:s:1:1_1 link \"Profile uid=admin\" url=\"https://example.test/u?uid=1_1\""
+        ),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("snapshot page=2 uid=u:s:1:2_button uid=u:s:1:2_after"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("console: user_uid=1_0 query?uid=2_button&ok=1 uid=admin"),
+        "{rewritten}"
+    );
+}
+
+#[test]
+fn in_flight_guard_decrements_on_panic_and_disconnected_wait_times_out() {
+    use crate::router::{DaemonError, ForwardResponse, InFlightGuard, wait_forward_response};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_guard, observed) = InFlightGuard::enter(&counter);
+        assert_eq!(observed, 1);
+        panic!("simulated forward panic");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    drop(client_stream);
+    let (_tx, rx) = mpsc::channel();
+    let client_gone = Arc::new(AtomicBool::new(false));
+    let response = ForwardResponse {
+        lines: rx,
+        client_gone: Arc::clone(&client_gone),
+        disconnect_grace: Duration::from_millis(80),
+    };
+    let started = std::time::Instant::now();
+    let err = wait_forward_response(&server_stream, response).unwrap_err();
+    assert!(matches!(err, DaemonError::Client(_)), "{err:?}");
+    assert!(client_gone.load(Ordering::SeqCst));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn close_respawned_daemon_pages_uses_target_id_and_continues_after_error() {
+    use crate::mcp::McpConnection;
+    use crate::router::{PageCleanup, close_respawned_daemon_pages};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let (near, far) = UnixStream::pair().unwrap();
+    let near_ctl = near.try_clone().unwrap();
+    let mcp = McpConnection::start(
+        Box::new(near.try_clone().unwrap()),
+        Box::new(BufReader::new(near)),
+        2,
+    );
+    let closed_pages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let closed_for_server = std::sync::Arc::clone(&closed_pages);
+
+    let server = std::thread::spawn(move || {
+        let mut reader = BufReader::new(far.try_clone().unwrap());
+        let mut writer = far;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let msg: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+            let id = msg["id"].clone();
+            let method = msg["method"].as_str().unwrap_or("");
+            if method == "tools/list" {
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                {"name": "page_id_for_target", "inputSchema": {"type": "object", "properties": {"targetId": {"type": "string"}}}},
+                                {"name": "list_pages", "inputSchema": {"type": "object", "properties": {}}},
+                                {"name": "close_page", "inputSchema": {"type": "object", "properties": {"pageId": {"type": "number"}}}}
+                            ]
+                        }
+                    })
+                )
+                .unwrap();
+            } else if method == "tools/call" {
+                let name = msg["params"]["name"].as_str().unwrap_or("");
+                match name {
+                    "list_pages" => {
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": "pages"}],
+                                    "structuredContent": {
+                                        "pages": [
+                                            {"id": 1, "url": "https://user.test/"},
+                                            {"id": 2, "url": "https://precious-user-tab.test/"},
+                                            {"id": 5, "url": "about:blank"},
+                                            {"id": 6, "url": "about:blank"}
+                                        ]
+                                    }
+                                }
+                            })
+                        )
+                        .unwrap();
+                    }
+                    "page_id_for_target" => {
+                        let target = msg["params"]["arguments"]["targetId"].as_str().unwrap();
+                        let reply = match target {
+                            "T_FIRST" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"content": [{"type": "text", "text": "Page ID: 5"}]}
+                            }),
+                            "T_SECOND" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"content": [{"type": "text", "text": "Page ID: 6"}]}
+                            }),
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": format!("No page with target ID {target}")}],
+                                    "isError": true
+                                }
+                            }),
+                        };
+                        writeln!(writer, "{reply}").unwrap();
+                    }
+                    "close_page" => {
+                        let page_id = msg["params"]["arguments"]["pageId"].as_u64().unwrap();
+                        closed_for_server.lock().unwrap().push(page_id);
+                        if page_id == 5 {
+                            writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{"type": "text", "text": "transient close failure"}],
+                                        "isError": true
+                                    }
+                                })
+                            )
+                            .unwrap();
+                        } else {
+                            writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"content": [{"type": "text", "text": "closed"}]}
+                                })
+                            )
+                            .unwrap();
+                        }
+                    }
+                    other => panic!("unexpected tool call: {other}"),
+                }
+            }
+            line.clear();
+        }
+    });
+
+    let err = close_respawned_daemon_pages(
+        &mcp,
+        vec![
+            // Unresolved URL + no target_id must never match user page 2 via old page_id.
+            PageCleanup {
+                page_id: 2,
+                page_url: None,
+                target_id: None,
+            },
+            // Target already closed before respawn; must not fall back to user page 2.
+            PageCleanup {
+                page_id: 2,
+                page_url: Some("https://precious-user-tab.test/".to_string()),
+                target_id: Some("T_GONE".to_string()),
+            },
+            // Renumbered 2 -> 5; close fails, cleanup must continue to T_SECOND (3 -> 6).
+            PageCleanup {
+                page_id: 2,
+                page_url: Some("about:blank".to_string()),
+                target_id: Some("T_FIRST".to_string()),
+            },
+            PageCleanup {
+                page_id: 3,
+                page_url: Some("about:blank".to_string()),
+                target_id: Some("T_SECOND".to_string()),
+            },
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("close_page 5 failed"), "{err}");
+    assert_eq!(*closed_pages.lock().unwrap(), vec![5, 6]);
+    near_ctl.shutdown(std::net::Shutdown::Write).unwrap();
+    drop(mcp);
+    server.join().unwrap();
+}

@@ -29,7 +29,7 @@ fake_devtools() {
 }
 
 json_escape() {
-  printf '%s' "$1" | sed ':a;N;$!ba;s|\\|\\\\|g; s|"|\\"|g; s|\n|\\n|g'
+  printf '%s' "$1" | awk 'BEGIN{RS="^$";ORS=""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\r/,"\\r"); gsub(/\n/,"\\n"); print}'
 }
 
 field_string() {
@@ -164,6 +164,9 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$(tools_list)" ;;
     *'"method":"tools/call"'*)
       name=$(field_string "$line" name)
+      if [ "${FAKE_MCP_ASYNC_HANG_TOOL:-}" = "$name" ]; then
+        continue
+      fi
       if [ "${FAKE_MCP_HANG_TOOL:-}" = "$name" ]; then
         sleep "${FAKE_MCP_HANG_SECS:-60}"
       fi
@@ -210,13 +213,28 @@ while IFS= read -r line; do
           fi ;;
         select_page)
           page_id=$(field_number "$line" pageId)
-          selected_page="$page_id"
-          save_state
-          tool_response "$id" "$(pages_text)" "{\"pages\":$(pages_structured)}" ;;
+          case " $page_ids " in
+            *" $page_id "*)
+              selected_page="$page_id"
+              save_state
+              tool_response "$id" "$(pages_text)" "{\"pages\":$(pages_structured)}" ;;
+            *)
+              error_response "$id" "No page found with ID $page_id" ;;
+          esac ;;
         take_snapshot)
           page_id=$(field_number "$line" pageId)
           [ -z "$page_id" ] && page_id="$selected_page"
-          tool_response "$id" "snapshot page=$page_id uid=${page_id}_button uid=${page_id}_after" "{}" ;;
+          extra=""
+          [ -n "${FAKE_MCP_SNAPSHOT_EXTRA:-}" ] && extra=" ${FAKE_MCP_SNAPSHOT_EXTRA}"
+          tool_response "$id" "snapshot page=$page_id uid=${page_id}_button uid=${page_id}_after${extra}" "{}" ;;
+        list_network_requests)
+          page_id=$(field_number "$line" pageId)
+          [ -z "$page_id" ] && page_id="$selected_page"
+          if [ -n "${FAKE_MCP_NETWORK_BODY:-}" ]; then
+            tool_response "$id" "${FAKE_MCP_NETWORK_BODY}" "{}"
+          else
+            tool_response "$id" "ok page=$page_id" "{}"
+          fi ;;
         navigating_click)
           error_response "$id" "Execution context was destroyed, most likely because of a navigation." ;;
         upload_file)

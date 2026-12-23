@@ -21,15 +21,23 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 pub(crate) const TIMEOUT_MESSAGE: &str = "MCP request timed out";
+pub(crate) const GATE_TIMEOUT_MESSAGE: &str = "MCP queue wait timed out";
+pub(crate) const STALLED_MESSAGE: &str = "chrome-devtools-mcp queue stalled";
 pub(crate) const CLOSED_MESSAGE: &str = "chrome-devtools-mcp closed stdout before responding";
+#[cfg(test)]
+pub(crate) const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(310);
+#[cfg(test)]
+pub(crate) const DEFAULT_ABANDONED_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Tool the nix build of chrome-devtools-mcp adds: the page id MCP gave the tab with a CDP target
 /// id. It reads MCP's page registry outside every queue.
@@ -105,7 +113,7 @@ pub(crate) fn queue_for(request: &serde_json::Value) -> Queue {
 /// Admits requests the way chrome-devtools-mcp's task runner starts them: page requests together,
 /// a context request alone, and a waiting context request ahead of later page requests.
 #[derive(Default)]
-struct Gate {
+pub(crate) struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -115,39 +123,107 @@ struct GateState {
     readers: usize,
     writer: bool,
     waiting_writers: usize,
+    closed: bool,
 }
 
 /// Holds a place in the gate until it is dropped, which happens when MCP answers the request (or
 /// the connection closes), not when the caller stops waiting.
-struct GateTicket {
+pub(crate) struct GateTicket {
     gate: Arc<Gate>,
     queue: Queue,
 }
 
 impl Gate {
-    fn enter(gate: &Arc<Gate>, queue: Queue) -> GateTicket {
+    pub(crate) fn enter(
+        gate: &Arc<Gate>,
+        queue: Queue,
+        timeout: Duration,
+    ) -> Result<GateTicket, &'static str> {
         let mut state = gate.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Err(CLOSED_MESSAGE);
+        }
         match queue {
             Queue::None => {}
             Queue::Page => {
-                while state.writer || state.waiting_writers > 0 {
-                    state = gate.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+                let deadline = Instant::now() + timeout;
+                while !state.closed && (state.writer || state.waiting_writers > 0) {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(GATE_TIMEOUT_MESSAGE);
+                    };
+                    let (next_state, wait_result) = gate
+                        .changed
+                        .wait_timeout_while(state, remaining, |s| {
+                            !s.closed && (s.writer || s.waiting_writers > 0)
+                        })
+                        .unwrap_or_else(|p| p.into_inner());
+                    state = next_state;
+                    if wait_result.timed_out()
+                        && !state.closed
+                        && (state.writer || state.waiting_writers > 0)
+                    {
+                        return Err(GATE_TIMEOUT_MESSAGE);
+                    }
+                }
+                if state.closed {
+                    return Err(CLOSED_MESSAGE);
                 }
                 state.readers += 1;
             }
             Queue::Context => {
                 state.waiting_writers += 1;
-                while state.writer || state.readers > 0 {
-                    state = gate.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+                let deadline = Instant::now() + timeout;
+                while !state.closed && (state.writer || state.readers > 0) {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        state.waiting_writers -= 1;
+                        gate.changed.notify_all();
+                        return Err(GATE_TIMEOUT_MESSAGE);
+                    };
+                    let (next_state, wait_result) = gate
+                        .changed
+                        .wait_timeout_while(state, remaining, |s| {
+                            !s.closed && (s.writer || s.readers > 0)
+                        })
+                        .unwrap_or_else(|p| p.into_inner());
+                    state = next_state;
+                    if wait_result.timed_out()
+                        && !state.closed
+                        && (state.writer || state.readers > 0)
+                    {
+                        state.waiting_writers -= 1;
+                        gate.changed.notify_all();
+                        return Err(GATE_TIMEOUT_MESSAGE);
+                    }
                 }
                 state.waiting_writers -= 1;
+                if state.closed {
+                    gate.changed.notify_all();
+                    return Err(CLOSED_MESSAGE);
+                }
                 state.writer = true;
             }
         }
-        GateTicket {
+        Ok(GateTicket {
             gate: Arc::clone(gate),
             queue,
-        }
+        })
+    }
+
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_state(&self) -> (usize, bool, usize, bool) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.readers,
+            state.writer,
+            state.waiting_writers,
+            state.closed,
+        )
     }
 }
 
@@ -164,29 +240,54 @@ impl Drop for GateTicket {
 }
 
 pub(crate) struct McpConnection {
+    self_weak: Weak<Self>,
     stdin: Mutex<Box<dyn Write + Send>>,
     pending: Mutex<HashMap<u64, mpsc::Sender<String>>>,
     next_id: AtomicU64,
     closed: AtomicBool,
+    stalled: AtomicBool,
     generation: u64,
     gate: Arc<Gate>,
+    gate_timeout: Duration,
+    abandoned_timeout: Duration,
     tools: OnceLock<Vec<ToolInfo>>,
 }
 
 impl McpConnection {
     /// Takes over an initialized MCP stdio pair and starts the reader thread.
+    #[cfg(test)]
     pub(crate) fn start(
         stdin: Box<dyn Write + Send>,
         reader: Box<dyn BufRead + Send>,
         generation: u64,
     ) -> Arc<Self> {
-        let connection = Arc::new(Self {
+        Self::start_with_timeouts(
+            stdin,
+            reader,
+            generation,
+            DEFAULT_GATE_TIMEOUT,
+            DEFAULT_ABANDONED_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn start_with_timeouts(
+        stdin: Box<dyn Write + Send>,
+        reader: Box<dyn BufRead + Send>,
+        generation: u64,
+        gate_timeout: Duration,
+        abandoned_timeout: Duration,
+    ) -> Arc<Self> {
+        let connection = Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(10_000),
             closed: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             generation,
             gate: Arc::default(),
+            gate_timeout,
+            abandoned_timeout,
             tools: OnceLock::new(),
         });
         let for_reader = Arc::clone(&connection);
@@ -200,6 +301,24 @@ impl McpConnection {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_stalled(&self) {
+        self.stalled.store(true, Ordering::SeqCst);
+        self.close_internal();
+    }
+
+    fn close_internal(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.gate.close();
+        // Dropping the senders wakes every waiting caller with a closed channel.
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
     }
 
     /// The tools this MCP process offers. The list is read once per process; a failed read is
@@ -250,11 +369,7 @@ impl McpConnection {
             }
             self.dispatch(line);
         }
-        self.closed.store(true, Ordering::SeqCst);
-        // Dropping the senders wakes every waiting caller with a closed channel.
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.clear();
-        }
+        self.close_internal();
     }
 
     fn dispatch(&self, line: &str) {
@@ -306,8 +421,23 @@ impl McpConnection {
         mut request: serde_json::Value,
         timeout: Duration,
     ) -> Result<String, String> {
-        let ticket = Gate::enter(&self.gate, queue_for(&request));
+        let ticket = match Gate::enter(&self.gate, queue_for(&request), self.gate_timeout) {
+            Ok(ticket) => ticket,
+            Err(GATE_TIMEOUT_MESSAGE) => {
+                self.mark_stalled();
+                return Err(GATE_TIMEOUT_MESSAGE.to_string());
+            }
+            Err(reason) => {
+                if self.is_stalled() {
+                    return Err(STALLED_MESSAGE.to_string());
+                }
+                return Err(reason.to_string());
+            }
+        };
         if self.is_closed() {
+            if self.is_stalled() {
+                return Err(STALLED_MESSAGE.to_string());
+            }
             return Err(CLOSED_MESSAGE.to_string());
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -325,21 +455,47 @@ impl McpConnection {
         match receiver.recv_timeout(timeout) {
             Ok(line) => Ok(line),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // MCP keeps running the tool. Keep its place in the gate until it answers, so the
-                // next request's timeout does not start while it still waits behind this one.
-                let timed_out_at = std::time::Instant::now();
+                // MCP keeps running the tool. Keep its place in the gate until it answers or
+                // exceeds the abandoned-request grace timeout, after which the generation is
+                // closed as stalled so waiting callers unblock.
+                let timed_out_at = Instant::now();
+                let abandoned_timeout = self.abandoned_timeout;
+                let weak = self.self_weak.clone();
                 thread::spawn(move || {
-                    let late = receiver.recv();
-                    eprintln!(
-                        "abandoned_response internal_id={id} arrived_after_timeout_ms={} answered={}",
-                        timed_out_at.elapsed().as_millis(),
-                        late.is_ok()
-                    );
+                    match receiver.recv_timeout(abandoned_timeout) {
+                        Ok(_) => {
+                            eprintln!(
+                                "abandoned_response internal_id={id} arrived_after_timeout_ms={} answered=true",
+                                timed_out_at.elapsed().as_millis(),
+                            );
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            eprintln!(
+                                "abandoned_response internal_id={id} arrived_after_timeout_ms={} answered=false",
+                                timed_out_at.elapsed().as_millis(),
+                            );
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            eprintln!(
+                                "warning: abandoned MCP request internal_id={id} still unanswered after {}ms; closing stalled generation",
+                                timed_out_at.elapsed().as_millis(),
+                            );
+                            if let Some(connection) = weak.upgrade() {
+                                connection.mark_stalled();
+                            }
+                        }
+                    }
                     drop(ticket);
                 });
                 Err(TIMEOUT_MESSAGE.to_string())
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CLOSED_MESSAGE.to_string()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if self.is_stalled() {
+                    Err(STALLED_MESSAGE.to_string())
+                } else {
+                    Err(CLOSED_MESSAGE.to_string())
+                }
+            }
         }
     }
 
@@ -628,5 +784,105 @@ mod tests {
         assert_eq!(waiting.join().unwrap().unwrap_err(), CLOSED_MESSAGE);
         assert!(mcp.is_closed());
         assert_eq!(mcp.generation(), 3);
+    }
+
+    #[test]
+    fn gate_enter_timeout_restores_waiting_writers_count() {
+        let gate = Arc::new(Gate::default());
+        let page_ticket = Gate::enter(&gate, Queue::Page, Duration::from_secs(1)).unwrap();
+        assert_eq!(gate.snapshot_state(), (1, false, 0, false));
+
+        let context_waiter = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || Gate::enter(&gate, Queue::Context, Duration::from_millis(80)))
+        };
+        thread::sleep(Duration::from_millis(20));
+        let page_waiter = {
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || Gate::enter(&gate, Queue::Page, Duration::from_millis(400)))
+        };
+
+        assert_eq!(
+            context_waiter.join().unwrap().err(),
+            Some(GATE_TIMEOUT_MESSAGE)
+        );
+        let second_page_ticket = page_waiter.join().unwrap().unwrap();
+        assert_eq!(gate.snapshot_state(), (2, false, 0, false));
+        drop(second_page_ticket);
+        drop(page_ticket);
+        assert_eq!(gate.snapshot_state(), (0, false, 0, false));
+    }
+
+    #[test]
+    fn abandoned_unanswered_tool_closes_stalled_generation_and_wakes_queued_callers() {
+        let (near, far) = UnixStream::pair().unwrap();
+        let mcp = McpConnection::start_with_timeouts(
+            Box::new(near.try_clone().unwrap()),
+            Box::new(BufReader::new(near)),
+            7,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        );
+        let mut server = BufReader::new(far.try_clone().unwrap());
+        let mut server_out = far;
+
+        let err = mcp
+            .call(
+                serde_json::json!({
+                    "method": "tools/call",
+                    "params": {"name": "click", "arguments": {"pageId": 1, "uid": "1_0"}}
+                }),
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert_eq!(err, TIMEOUT_MESSAGE);
+        let _hung_click = read_request(&mut server);
+
+        // Unqueued probe still succeeds immediately while the page tool remains hung.
+        let probe = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || mcp.call(serde_json::json!({"method": "tools/list"}), deadline()))
+        };
+        let probe_req = read_request(&mut server);
+        assert_eq!(probe_req["method"], "tools/list");
+        writeln!(
+            server_out,
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":[]}}}}"#,
+            probe_req["id"]
+        )
+        .unwrap();
+        assert!(probe.join().unwrap().is_ok());
+
+        let context_call = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.call(
+                    serde_json::json!({
+                        "method": "tools/call",
+                        "params": {"name": "list_pages", "arguments": {}}
+                    }),
+                    deadline(),
+                )
+            })
+        };
+        let page_call = {
+            let mcp = Arc::clone(&mcp);
+            thread::spawn(move || {
+                mcp.call(
+                    serde_json::json!({
+                        "method": "tools/call",
+                        "params": {"name": "click", "arguments": {"pageId": 2, "uid": "2_0"}}
+                    }),
+                    deadline(),
+                )
+            })
+        };
+
+        let ctx_err = context_call.join().unwrap().unwrap_err();
+        let page_err = page_call.join().unwrap().unwrap_err();
+        assert_eq!(ctx_err, STALLED_MESSAGE);
+        assert_eq!(page_err, STALLED_MESSAGE);
+        assert!(mcp.is_stalled());
+        assert!(mcp.is_closed());
     }
 }

@@ -135,6 +135,31 @@ pub(crate) fn mcp_probe_timeout() -> Duration {
         .unwrap_or(MCP_PROBE_TIMEOUT)
 }
 
+pub(crate) fn mcp_gate_timeout() -> Duration {
+    env::var("CHROME_DEVTOOLS_MCP_GATE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| {
+            mcp_heavy_request_timeout()
+                .max(mcp_request_timeout())
+                .saturating_add(mcp_probe_timeout())
+        })
+}
+
+pub(crate) fn mcp_abandoned_timeout() -> Duration {
+    env::var("CHROME_DEVTOOLS_MCP_ABANDONED_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| {
+            mcp_heavy_request_timeout()
+                .max(mcp_request_timeout())
+                .saturating_mul(2)
+                .max(mcp_probe_timeout())
+        })
+}
+
 pub(crate) const DIAGNOSTIC_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn diagnostic_window() -> Duration {
@@ -192,6 +217,7 @@ pub(crate) fn upload_file_cdp_fallback_enabled() -> bool {
 pub(crate) struct PageCleanup {
     pub(crate) page_id: u64,
     pub(crate) page_url: Option<String>,
+    pub(crate) target_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +629,7 @@ fn page_cleanup_for_session(session: SessionState) -> Option<PageCleanup> {
         session.page_id.map(|page_id| PageCleanup {
             page_id,
             page_url: session.page_url,
+            target_id: session.target_id,
         })
     } else {
         None
@@ -690,7 +717,13 @@ pub(crate) fn start_mcp_runtime(profile: &Profile, generation: u64) -> Result<Mc
     initialize_daemon_mcp(&mut stdin, &mut reader)?;
     Ok(McpRuntime {
         child,
-        connection: McpConnection::start(Box::new(stdin), Box::new(reader), generation),
+        connection: McpConnection::start_with_timeouts(
+            Box::new(stdin),
+            Box::new(reader),
+            generation,
+            mcp_gate_timeout(),
+            mcp_abandoned_timeout(),
+        ),
         port,
     })
 }
@@ -803,7 +836,7 @@ pub(crate) struct RouterShared {
     profile: Profile,
     sessions: SharedSessions,
     runtime: Mutex<McpRuntime>,
-    in_flight: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
     diagnostics: Mutex<Diagnostics>,
     upload_file_cdp_fallback: bool,
 }
@@ -812,19 +845,39 @@ impl RouterShared {
     /// Returns the live MCP connection and Chrome port, restarting Chrome and MCP first when
     /// either is gone.
     fn connection(&self) -> Result<(Arc<McpConnection>, u16), String> {
+        let (candidate, port, generation) = {
+            let mut runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| "MCP runtime lock poisoned".to_string())?;
+            let child_exited = runtime
+                .child
+                .try_wait()
+                .map_err(|error| format!("failed to poll chrome-devtools-mcp: {error}"))?
+                .is_some();
+            if child_exited || runtime.connection.is_closed() {
+                let reason = if runtime.connection.is_stalled() {
+                    "mcp queue stalled"
+                } else {
+                    "mcp exited"
+                };
+                self.respawn(&mut runtime, reason)?;
+                return Ok((Arc::clone(&runtime.connection), runtime.port));
+            }
+            (
+                Arc::clone(&runtime.connection),
+                runtime.port,
+                runtime.connection.generation(),
+            )
+        };
+        if is_devtools_ready(port) {
+            return Ok((candidate, port));
+        }
         let mut runtime = self
             .runtime
             .lock()
             .map_err(|_| "MCP runtime lock poisoned".to_string())?;
-        let exited = runtime
-            .child
-            .try_wait()
-            .map_err(|error| format!("failed to poll chrome-devtools-mcp: {error}"))?
-            .is_some()
-            || runtime.connection.is_closed();
-        if exited {
-            self.respawn(&mut runtime, "mcp exited")?;
-        } else if !is_devtools_ready(runtime.port) {
+        if runtime.connection.generation() == generation {
             self.respawn(&mut runtime, "devtools unreachable")?;
         }
         Ok((Arc::clone(&runtime.connection), runtime.port))
@@ -880,6 +933,15 @@ impl RouterShared {
             self.upload_file_cdp_fallback,
         ) {
             Ok(lines) => lines,
+            Err(message)
+                if mcp.is_stalled()
+                    || message.contains(mcp::GATE_TIMEOUT_MESSAGE)
+                    || message.contains(mcp::STALLED_MESSAGE) =>
+            {
+                eprintln!("warning: MCP queue stalled ({message}); respawning runtime");
+                self.respawn_generation(mcp.generation(), "mcp queue stalled");
+                error_response_for_line(line, &message)
+            }
             Err(message) if message == mcp::TIMEOUT_MESSAGE => {
                 // A request that outlived its timeout may be a slow tool or a hung MCP. A quick
                 // tools/list tells them apart; only a hung MCP is restarted. A request whose client
@@ -899,7 +961,7 @@ impl RouterShared {
                 error_response_for_line(
                     line,
                     &format!(
-                        "{message}; the tool may still have completed in the background (e.g. screenshot files may still be written) — its late result is discarded"
+                        "{message}; the tool may still have completed in the background (e.g. screenshot files may still be written); its late result is discarded"
                     ),
                 )
             }
@@ -1030,6 +1092,28 @@ fn request_label(line: &str) -> (String, String) {
     (method, tool)
 }
 
+pub(crate) struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InFlightGuard {
+    pub(crate) fn enter(counter: &Arc<AtomicUsize>) -> (Self, usize) {
+        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            Self {
+                counter: Arc::clone(counter),
+            },
+            count,
+        )
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl RouterHandle {
     pub(crate) fn start(profile: Profile, runtime: McpRuntime, sessions: SharedSessions) -> Self {
         Self {
@@ -1037,7 +1121,7 @@ impl RouterHandle {
                 profile,
                 sessions,
                 runtime: Mutex::new(runtime),
-                in_flight: AtomicUsize::new(0),
+                in_flight: Arc::new(AtomicUsize::new(0)),
                 diagnostics: Mutex::new(Diagnostics::default()),
                 upload_file_cdp_fallback: upload_file_cdp_fallback_enabled(),
             }),
@@ -1055,16 +1139,20 @@ impl RouterHandle {
         let client_gone = Arc::new(AtomicBool::new(false));
         let client_gone_for_thread = Arc::clone(&client_gone);
         let shared = Arc::clone(&self.shared);
+        let disconnect_grace = request_timeout_for_line(line)
+            .saturating_add(mcp_probe_timeout())
+            .max(mcp_gate_timeout());
         let session_id = session_id.map(|id| id.to_string());
         let line = line.to_string();
         let started_at = Instant::now();
-        let in_flight_at_start = shared.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let (in_flight_guard, in_flight_at_start) = InFlightGuard::enter(&shared.in_flight);
         thread::Builder::new()
             .name("mcp-forward".to_string())
             .spawn(move || {
+                let in_flight = in_flight_guard;
                 let lines = shared.forward(session_id.as_deref(), &line, &client_gone_for_thread);
                 let _ = response_tx.send(Ok(lines));
-                shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+                drop(in_flight);
                 record_forward_diagnostic(
                     &shared.diagnostics,
                     session_id.as_deref(),
@@ -1074,12 +1162,12 @@ impl RouterHandle {
                 );
             })
             .map_err(|error| {
-                self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
                 DaemonError::Fatal(format!("failed to start MCP request thread: {error}"))
             })?;
         Ok(ForwardResponse {
             lines: response_rx,
             client_gone,
+            disconnect_grace,
         })
     }
 
@@ -1100,18 +1188,17 @@ impl RouterHandle {
         // cleanup and see the pages closed.
         let turn = take_tab_turn();
         let shared = Arc::clone(&self.shared);
-        shared.in_flight.fetch_add(1, Ordering::SeqCst);
+        let (in_flight_guard, _) = InFlightGuard::enter(&shared.in_flight);
         thread::Builder::new()
             .name("mcp-close-pages".to_string())
             .spawn(move || {
+                let _in_flight = in_flight_guard;
                 let connection = shared.connection();
                 let _turn = turn.wait();
                 let result = connection.and_then(|(mcp, _)| close_daemon_pages(&mcp, pages));
                 let _ = response_tx.send(result);
-                shared.in_flight.fetch_sub(1, Ordering::SeqCst);
             })
             .map_err(|error| {
-                self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
                 DaemonError::Fatal(format!("failed to start MCP page cleanup thread: {error}"))
             })?;
         Ok(response_rx)
@@ -1263,13 +1350,36 @@ fn list_page_ids(mcp: &McpConnection) -> Result<Vec<u64>, String> {
     Ok(response_page_ids(&response))
 }
 
-fn close_respawned_daemon_pages(
+fn try_close_mcp_page(mcp: &McpConnection, page_id: u64, timeout: Duration) -> Result<(), String> {
+    let response = mcp.call(
+        serde_json::json!({
+            "method": "tools/call",
+            "params": {
+                "name": "close_page",
+                "arguments": { "pageId": page_id }
+            }
+        }),
+        timeout,
+    )?;
+    if response.get("error").is_some()
+        || response
+            .pointer("/result/isError")
+            .and_then(|value| value.as_bool())
+            == Some(true)
+    {
+        return Err(format!("close_page {page_id} failed: {response}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn close_respawned_daemon_pages(
     mcp: &McpConnection,
     pages: Vec<PageCleanup>,
 ) -> Result<(), String> {
     if pages.is_empty() {
         return Ok(());
     }
+    let timeout = mcp_probe_timeout();
     let response = mcp.call(
         serde_json::json!({
             "method": "tools/call",
@@ -1278,100 +1388,128 @@ fn close_respawned_daemon_pages(
                 "arguments": {}
             }
         }),
-        mcp_probe_timeout(),
+        timeout,
     )?;
     let entries = response_page_entries(&response);
     let mut open_count = entries.len();
+    if open_count <= 1 {
+        return Ok(());
+    }
+    let has_target_lookup = mcp
+        .has_tool(mcp::PAGE_ID_FOR_TARGET, timeout)
+        .unwrap_or(false);
     let mut closed_ids = HashSet::new();
-    let mut remaining_urls = pages.iter().filter_map(|page| page.page_url.as_ref()).fold(
-        HashMap::<String, usize>::new(),
-        |mut counts, url| {
-            *counts.entry(url.clone()).or_default() += 1;
-            counts
-        },
-    );
+    let mut errors = Vec::new();
 
     for page in &pages {
         if open_count <= 1 {
-            return Ok(());
+            break;
         }
-        let Some(entry) = entries.iter().find(|entry| {
-            entry.id == page.page_id
-                && page
-                    .page_url
-                    .as_ref()
-                    .map(|url| &entry.url == url)
-                    .unwrap_or(true)
-        }) else {
+        if has_target_lookup {
+            if let Some(target_id) = page.target_id.as_deref() {
+                match page_id_for_target(mcp, target_id) {
+                    Ok(resolved_id) => {
+                        if closed_ids.contains(&resolved_id) {
+                            continue;
+                        }
+                        match try_close_mcp_page(mcp, resolved_id, timeout) {
+                            Ok(()) => {
+                                closed_ids.insert(resolved_id);
+                                open_count -= 1;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "warning: failed to close respawned page {resolved_id} (target {target_id}): {}",
+                                    log_escape(&error)
+                                );
+                                errors.push(error);
+                            }
+                        }
+                    }
+                    Err(PageLookup::NotYet(_)) => {}
+                    Err(PageLookup::Failed(error)) => {
+                        eprintln!(
+                            "warning: failed to resolve respawned target {target_id}: {}",
+                            log_escape(&error)
+                        );
+                        errors.push(error);
+                    }
+                }
+                continue;
+            }
+        }
+
+        let Some(url) = page
+            .page_url
+            .as_deref()
+            .filter(|url| !url.is_empty() && *url != "about:blank")
+        else {
             continue;
         };
-        let _ = mcp.call(
-            serde_json::json!({
-                "method": "tools/call",
-                "params": {
-                    "name": "close_page",
-                    "arguments": { "pageId": entry.id }
-                }
-            }),
-            mcp_probe_timeout(),
-        )?;
-        closed_ids.insert(entry.id);
-        open_count -= 1;
-        if let Some(url) = page.page_url.as_ref() {
-            if let Some(count) = remaining_urls.get_mut(url) {
-                *count = count.saturating_sub(1);
+        let candidate = entries
+            .iter()
+            .find(|entry| {
+                !closed_ids.contains(&entry.id) && entry.id == page.page_id && entry.url == url
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|entry| !closed_ids.contains(&entry.id) && entry.url == url)
+            });
+        let Some(entry) = candidate else {
+            continue;
+        };
+        match try_close_mcp_page(mcp, entry.id, timeout) {
+            Ok(()) => {
+                closed_ids.insert(entry.id);
+                open_count -= 1;
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: failed to close respawned page {}: {}",
+                    entry.id,
+                    log_escape(&error)
+                );
+                errors.push(error);
             }
         }
     }
 
-    for entry in &entries {
-        if open_count <= 1 {
-            return Ok(());
-        }
-        if closed_ids.contains(&entry.id) || entry.url == "about:blank" {
-            continue;
-        }
-        let Some(count) = remaining_urls.get_mut(&entry.url) else {
-            continue;
-        };
-        if *count == 0 {
-            continue;
-        }
-        let _ = mcp.call(
-            serde_json::json!({
-                "method": "tools/call",
-                "params": {
-                    "name": "close_page",
-                    "arguments": { "pageId": entry.id }
-                }
-            }),
-            mcp_probe_timeout(),
-        )?;
-        *count -= 1;
-        open_count -= 1;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
-    Ok(())
 }
 
 /// Closes the pages; the caller holds the tab lock.
 fn close_daemon_pages(mcp: &McpConnection, pages: Vec<PageCleanup>) -> Result<(), String> {
+    let mut errors = Vec::new();
     for page in pages {
-        let current = list_page_ids(mcp)?;
+        let current = match list_page_ids(mcp) {
+            Ok(current) => current,
+            Err(error) => {
+                errors.push(error);
+                break;
+            }
+        };
         if current.len() <= 1 || !current.contains(&page.page_id) {
             continue;
         }
-        let _ = mcp_call(
-            mcp,
-            serde_json::json!({
-                "method": "tools/call",
-                "params": {
-                    "name": "close_page",
-                    "arguments": { "pageId": page.page_id }
-                }
-            }),
-        )?;
+        if let Err(error) = try_close_mcp_page(mcp, page.page_id, mcp_request_timeout()) {
+            eprintln!(
+                "warning: failed to close daemon page {}: {}",
+                page.page_id,
+                log_escape(&error)
+            );
+            errors.push(error);
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn ensure_session_page(
@@ -2081,13 +2219,13 @@ fn run_native_tool(
             )?;
             if let Some(session_id) = session_id {
                 if let Some(page_id) = session_page(sessions, session_id) {
-                    let _ = record_session_page(
+                    record_session_page(
                         sessions,
                         session_id,
                         page_id,
                         session_page_created_by_daemon(sessions, session_id),
                         Some(final_url.clone()),
-                    );
+                    )?;
                 }
             }
             Ok(format!(
@@ -2349,13 +2487,13 @@ fn run_native_tool(
             )?;
             if let Some(session_id) = session_id {
                 if let Some(page_id) = session_page(sessions, session_id) {
-                    let _ = record_session_page(
+                    record_session_page(
                         sessions,
                         session_id,
                         page_id,
                         session_page_created_by_daemon(sessions, session_id),
                         Some(final_url),
-                    );
+                    )?;
                 }
             }
             Ok(message)
@@ -2551,21 +2689,101 @@ fn push_unique(out: &mut Vec<String>, value: &str) {
     }
 }
 
-fn collect_text_uids(text: &str, out: &mut Vec<String>) {
-    let mut rest = text;
-    while let Some(index) = rest.find("uid=") {
-        let after = &rest[index + 4..];
-        let end = after
-            .find(|character: char| {
-                character.is_whitespace()
-                    || matches!(character, ')' | ']' | '}' | ',' | ';' | '"' | '\'')
-            })
-            .unwrap_or(after.len());
-        if end > 0 {
-            push_unique(out, &after[..end]);
+pub(crate) fn is_snapshot_raw_uid(candidate: &str) -> bool {
+    let Some((prefix, suffix)) = candidate.split_once('_') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.bytes().all(|byte| byte.is_ascii_digit())
+        && !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+pub(crate) fn should_rewrite_uid_response(
+    tool_name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> bool {
+    tool_name == "take_snapshot"
+        || arguments
+            .and_then(|arguments| arguments.get("includeSnapshot"))
+            .and_then(|value| value.as_bool())
+            == Some(true)
+}
+
+enum SnapshotTextPart<'a> {
+    Segment(&'a str),
+    Uid(&'a str),
+}
+
+fn scan_snapshot_text_uids<'a>(text: &'a str, mut on_part: impl FnMut(SnapshotTextPart<'a>)) {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut emitted = 0;
+    let mut line_start = true;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    while index < bytes.len() {
+        if !in_quotes
+            && text[index..].starts_with("uid=")
+            && (line_start || matches!(bytes[index - 1], b' ' | b'\t'))
+        {
+            let val_start = index + 4;
+            let mut val_end = val_start;
+            while val_end < bytes.len()
+                && (bytes[val_end].is_ascii_alphanumeric() || bytes[val_end] == b'_')
+            {
+                val_end += 1;
+            }
+            let candidate = &text[val_start..val_end];
+            let valid_boundary = val_end == bytes.len()
+                || text[val_end..].chars().next().is_some_and(|ch| {
+                    ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | ',' | ';')
+                });
+            if is_snapshot_raw_uid(candidate) && valid_boundary {
+                on_part(SnapshotTextPart::Segment(&text[emitted..val_start]));
+                on_part(SnapshotTextPart::Uid(candidate));
+                index = val_end;
+                emitted = val_end;
+                line_start = false;
+                escaped = false;
+                continue;
+            }
         }
-        rest = &after[end..];
+
+        let ch = text[index..].chars().next().expect("index < len");
+        match ch {
+            '\n' | '\r' => {
+                line_start = true;
+                in_quotes = false;
+                escaped = false;
+            }
+            '\\' if in_quotes => {
+                escaped = !escaped;
+                line_start = false;
+            }
+            '"' if !escaped => {
+                in_quotes = !in_quotes;
+                line_start = false;
+            }
+            _ => {
+                escaped = false;
+                line_start = false;
+            }
+        }
+        index += ch.len_utf8();
     }
+    on_part(SnapshotTextPart::Segment(&text[emitted..]));
+}
+
+pub(crate) fn collect_text_uids(text: &str, out: &mut Vec<String>) {
+    scan_snapshot_text_uids(text, |part| {
+        if let SnapshotTextPart::Uid(raw_uid) = part {
+            push_unique(out, raw_uid);
+        }
+    });
 }
 
 fn replace_raw_uids(value: &mut serde_json::Value, replacements: &HashMap<String, String>) {
@@ -2595,27 +2813,18 @@ fn replace_raw_uids(value: &mut serde_json::Value, replacements: &HashMap<String
     }
 }
 
-fn replace_text_uids(text: &str, replacements: &HashMap<String, String>) -> String {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(index) = rest.find("uid=") {
-        output.push_str(&rest[..index + 4]);
-        let after = &rest[index + 4..];
-        let end = after
-            .find(|character: char| {
-                character.is_whitespace()
-                    || matches!(character, ')' | ']' | '}' | ',' | ';' | '"' | '\'')
-            })
-            .unwrap_or(after.len());
-        let raw_uid = &after[..end];
-        if let Some(token) = replacements.get(raw_uid) {
-            output.push_str(token);
-        } else {
-            output.push_str(raw_uid);
+pub(crate) fn replace_text_uids(text: &str, replacements: &HashMap<String, String>) -> String {
+    let mut output = String::with_capacity(text.len());
+    scan_snapshot_text_uids(text, |part| match part {
+        SnapshotTextPart::Segment(segment) => output.push_str(segment),
+        SnapshotTextPart::Uid(raw_uid) => {
+            if let Some(token) = replacements.get(raw_uid) {
+                output.push_str(token);
+            } else {
+                output.push_str(raw_uid);
+            }
         }
-        rest = &after[end..];
-    }
-    output.push_str(rest);
+    });
     output
 }
 
@@ -2625,6 +2834,9 @@ fn rewrite_uid_response(
     session_id: &str,
     page_id: u64,
 ) -> Result<String, String> {
+    if response_is_error(line) {
+        return Ok(line.to_string());
+    }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Ok(line.to_string());
     };
@@ -3093,6 +3305,8 @@ fn route_request(
                     return Ok(request_error_line(&forwarded, &message));
                 }
             }
+            let produces_snapshot =
+                should_rewrite_uid_response(other, forwarded.pointer("/params/arguments"));
             let navigated_url = if other == "navigate_page" {
                 forwarded
                     .get("params")
@@ -3160,29 +3374,22 @@ fn route_request(
                 lines
             };
             if let Some(url) = navigated_url {
-                let errored = lines
-                    .last()
-                    .and_then(|last| serde_json::from_str::<serde_json::Value>(last).ok())
-                    .map(|response| {
-                        response.get("error").is_some()
-                            || response
-                                .get("result")
-                                .and_then(|result| result.get("isError"))
-                                .and_then(|is_error| is_error.as_bool())
-                                == Some(true)
-                    })
-                    .unwrap_or(false);
+                let errored = lines.last().is_some_and(|last| response_is_error(last));
                 if !errored {
-                    let _ = record_session_page(
+                    record_session_page(
                         sessions,
                         session_id,
                         page_id,
                         session_page_created_by_daemon(sessions, session_id),
                         Some(url),
-                    );
+                    )?;
                 }
             }
-            rewrite_uid_responses(lines, sessions, session_id, page_id)
+            if produces_snapshot {
+                rewrite_uid_responses(lines, sessions, session_id, page_id)
+            } else {
+                Ok(lines)
+            }
         }
         _ => forward_line(mcp, line),
     }
@@ -3231,15 +3438,17 @@ fn route_new_page(
         .unwrap_or_default();
     let lines = forward_line(mcp, &forwarded.to_string())?;
     if let (Some(session_id), Some(last)) = (session_id, lines.last()) {
-        if let Ok(response) = serde_json::from_str::<serde_json::Value>(last) {
-            if let Some(page_id) = selected_page_id(&response) {
-                let _ = record_session_page(sessions, session_id, page_id, true, url.clone());
-                if let Some(port) = port {
-                    let target_id = added_target_id(port, &before)
-                        .or_else(|| pin_page_target(mcp, port, page_id, url.as_deref()).ok());
-                    if let Some(target_id) = target_id {
-                        set_session_target_id(sessions, session_id, Some(target_id.clone()));
-                        attach_dialog_watcher(sessions, session_id, port, &target_id);
+        if !response_is_error(last) {
+            if let Ok(response) = serde_json::from_str::<serde_json::Value>(last) {
+                if let Some(page_id) = selected_page_id(&response) {
+                    record_session_page(sessions, session_id, page_id, true, url.clone())?;
+                    if let Some(port) = port {
+                        let target_id = added_target_id(port, &before)
+                            .or_else(|| pin_page_target(mcp, port, page_id, url.as_deref()).ok());
+                        if let Some(target_id) = target_id {
+                            set_session_target_id(sessions, session_id, Some(target_id.clone()));
+                            attach_dialog_watcher(sessions, session_id, port, &target_id);
+                        }
                     }
                 }
             }
@@ -3265,14 +3474,11 @@ fn route_select_page(
     let _tabs = tab_changes();
     let lines = forward_line(mcp, line)?;
     if let (Some(session_id), Some(page_id)) = (session_id, requested) {
-        let response = lines
-            .last()
-            .and_then(|last| serde_json::from_str::<serde_json::Value>(last).ok());
-        let errored = response
-            .as_ref()
-            .map(|response| response.get("error").is_some())
-            .unwrap_or(false);
+        let errored = lines.last().is_none_or(|last| response_is_error(last));
         if !errored {
+            let response = lines
+                .last()
+                .and_then(|last| serde_json::from_str::<serde_json::Value>(last).ok());
             let url = response
                 .as_ref()
                 .map(response_page_entries)
@@ -3283,8 +3489,13 @@ fn route_select_page(
                         .map(|entry| entry.url)
                 })
                 .filter(|url| !url.is_empty());
-            let _ = record_session_page(sessions, session_id, page_id, false, url);
-            let _ = ensure_session_target(mcp, profile, sessions, session_id);
+            record_session_page(sessions, session_id, page_id, false, url)?;
+            if let Err(error) = ensure_session_target(mcp, profile, sessions, session_id) {
+                eprintln!(
+                    "warning: failed to resolve session target after select_page session={session_id} page={page_id}: {}",
+                    log_escape(&error)
+                );
+            }
         }
     }
     Ok(lines)
@@ -3450,11 +3661,12 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<(), DaemonError> {
 
 /// Where a forwarded request's response arrives, and how its thread learns the client is gone.
 pub(crate) struct ForwardResponse {
-    lines: mpsc::Receiver<Result<Vec<String>, String>>,
-    client_gone: Arc<AtomicBool>,
+    pub(crate) lines: mpsc::Receiver<Result<Vec<String>, String>>,
+    pub(crate) client_gone: Arc<AtomicBool>,
+    pub(crate) disconnect_grace: Duration,
 }
 
-fn wait_forward_response(
+pub(crate) fn wait_forward_response(
     stream: &UnixStream,
     response: ForwardResponse,
 ) -> Result<Vec<String>, DaemonError> {
@@ -3463,10 +3675,20 @@ fn wait_forward_response(
             Ok(result) => return result.map_err(DaemonError::Fatal),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if client_disconnected(stream)? {
-                    // The request keeps running in MCP. Keep the session bound until it ends, so
-                    // no other binder works on the same session (and its tab) meanwhile.
+                    // The request keeps running in MCP. Keep the session bound until it ends or
+                    // exceeds the bounded grace timeout, so no other binder works on the same
+                    // session meanwhile without leaking BoundSessionGuard forever.
                     response.client_gone.store(true, Ordering::SeqCst);
-                    let _ = response.lines.recv();
+                    if response
+                        .lines
+                        .recv_timeout(response.disconnect_grace)
+                        .is_err()
+                    {
+                        eprintln!(
+                            "warning: releasing bound session after disconnected forward exceeded {}ms",
+                            response.disconnect_grace.as_millis()
+                        );
+                    }
                     return Err(DaemonError::Client(
                         "daemon client disconnected during MCP forward".to_string(),
                     ));
