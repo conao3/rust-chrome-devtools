@@ -5,10 +5,15 @@ on:
     - cron: "0 21 * * 0"
   workflow_dispatch:
 
+concurrency:
+  group: bump-chrome-devtools-mcp
+  cancel-in-progress: true
+
 jobs:
   bump:
     name: Bump chrome-devtools-mcp pin
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write
@@ -26,26 +31,45 @@ jobs:
       - name: Check latest version
         id: check
         run: |
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
           current=$(sed -n 's/^  version = "\(.*\)";$/\1/p' nix/chrome-devtools-mcp.nix)
-          latest=$(curl -fsSL https://registry.npmjs.org/chrome-devtools-mcp/latest | jq -r .version)
+          if [[ ! "$current" =~ $semver_re ]]; then
+            echo "::error::Invalid current version in nix/chrome-devtools-mcp.nix: $current"
+            exit 1
+          fi
+          latest=$(curl -fsSL https://registry.npmjs.org/chrome-devtools-mcp/latest | jq -er .version)
+          if [[ ! "$latest" =~ $semver_re ]]; then
+            echo "::error::Invalid latest version from npm registry: $latest"
+            exit 1
+          fi
           echo "current=$current" >> "$GITHUB_OUTPUT"
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
           echo "chrome-devtools-mcp: current=$current latest=$latest"
 
       - name: Update pin
         if: steps.check.outputs.current != steps.check.outputs.latest
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
         run: |
-          latest='${{ steps.check.outputs.latest }}'
           prefetch=$(nix store prefetch-file --unpack --hash-type sha256 --json \
-            "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-${latest}.tgz")
-          hash=$(jq -r .hash <<<"$prefetch")
-          package=$(jq -r .storePath <<<"$prefetch")
-          sed -i "s|^  version = \".*\";$|  version = \"$latest\";|" nix/chrome-devtools-mcp.nix
+            "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-${LATEST}.tgz")
+          hash=$(jq -er .hash <<<"$prefetch")
+          package=$(jq -er .storePath <<<"$prefetch")
+          sed -i "s|^  version = \".*\";$|  version = \"$LATEST\";|" nix/chrome-devtools-mcp.nix
           sed -i "s|hash = \"sha256-[^\"]*\";|hash = \"$hash\";|" nix/chrome-devtools-mcp.nix
-          sed -i "s|^pub(crate) const DEFAULT_MCP_VERSION: &str = \".*\";$|pub(crate) const DEFAULT_MCP_VERSION: \&str = \"$latest\";|" src/daemon.rs
-          sed -i "s|pinned to [0-9][0-9.]* (the Nix package|pinned to $latest (the Nix package|" SKILL.md
+          sed -i "s|^pub(crate) const DEFAULT_MCP_VERSION: &str = \".*\";$|pub(crate) const DEFAULT_MCP_VERSION: \&str = \"$LATEST\";|" src/daemon.rs
+          sed -i "s|pinned to [0-9][0-9A-Za-z.-]* (the Nix package|pinned to $LATEST (the Nix package|" SKILL.md
           # The daemon mirrors each tool's queue from this file; the Nix build checks it.
           nix shell nixpkgs#nodejs --command node nix/mcp-tool-queues.mjs "$package" > nix/mcp-tool-queues.json
+
+      - name: Verify updated pin files
+        if: steps.check.outputs.current != steps.check.outputs.latest
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          grep -F "  version = \"$LATEST\";" nix/chrome-devtools-mcp.nix
+          grep -F "pub(crate) const DEFAULT_MCP_VERSION: &str = \"$LATEST\";" src/daemon.rs
+          grep -F "pinned to $LATEST (the Nix package" SKILL.md
 
       - name: Build updated packages
         if: steps.check.outputs.current != steps.check.outputs.latest

@@ -2670,3 +2670,22 @@ fn control_protocol_escapes_multiline_errors_and_spoofed_session_fields() {
     assert_eq!(parsed["PageUrl"], hostile_url);
     assert_eq!(parsed["TargetId"], hostile_target);
 }
+
+#[test]
+fn mcp_version_pin_stays_synchronized_across_daemon_nix_and_skill_docs() {
+    use crate::daemon::DEFAULT_MCP_VERSION;
+
+    let nix_pkg = include_str!("../nix/chrome-devtools-mcp.nix");
+    let expected_nix = format!("  version = \"{DEFAULT_MCP_VERSION}\";");
+    assert!(
+        nix_pkg.contains(&expected_nix),
+        "nix/chrome-devtools-mcp.nix does not contain {expected_nix:?}"
+    );
+
+    let skill_doc = include_str!("../SKILL.md");
+    let expected_skill = format!("pinned to {DEFAULT_MCP_VERSION} (the Nix package");
+    assert!(
+        skill_doc.contains(&expected_skill),
+        "SKILL.md does not contain {expected_skill:?}"
+    );
+}

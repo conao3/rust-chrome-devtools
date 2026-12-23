@@ -72,6 +72,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           read -ra files <<< "$VERSION_FILES"
           git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - run: make fmt-check
+      - run: make lint
+      - run: make test
       - name: Verify crate
         run: cargo publish --locked --dry-run
       - name: Bundle the version commit
