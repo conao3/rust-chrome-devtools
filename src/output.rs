@@ -252,7 +252,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -280,7 +280,7 @@ mod tests {
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
     }
 
-    fn assert_closed_table_blocks(rendered: &str) {
+    pub(crate) fn assert_closed_table_blocks(rendered: &str) {
         let lines: Vec<&str> = rendered.lines().collect();
         assert!(!lines.is_empty(), "expected non-empty table output");
         let mut index = 0;

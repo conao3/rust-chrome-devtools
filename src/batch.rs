@@ -95,6 +95,7 @@ pub(crate) fn parse_shorthand_step(input: &str) -> Result<Value> {
                 "--steps shorthand expects Key=Value pairs separated by commas, got: {part}"
             )));
         };
+        let key = key.trim();
         let raw = raw.trim();
         let value = if raw.starts_with('{') || raw.starts_with('[') {
             serde_json::from_str(raw)
@@ -108,7 +109,7 @@ pub(crate) fn parse_shorthand_step(input: &str) -> Result<Value> {
         } else {
             Value::String(raw.to_string())
         };
-        step.insert(key.trim().to_string(), value);
+        step.insert(key.to_string(), value);
     }
     Ok(Value::Object(step))
 }

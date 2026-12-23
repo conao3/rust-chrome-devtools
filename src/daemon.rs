@@ -634,12 +634,14 @@ pub(crate) fn bind_timeout() -> Duration {
     timeout_from_env("CHROME_DEVTOOLS_BIND_TIMEOUT_SECS", 120)
 }
 
-pub(crate) fn timeout_from_env(variable: &str, default_secs: u64) -> Duration {
-    env::var(variable)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
+pub(crate) fn timeout_from_value(raw: Option<&str>, default_secs: u64) -> Duration {
+    raw.and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(default_secs))
+}
+
+pub(crate) fn timeout_from_env(variable: &str, default_secs: u64) -> Duration {
+    timeout_from_value(env::var(variable).ok().as_deref(), default_secs)
 }
 
 pub(crate) fn is_timeout_error(error: &std::io::Error) -> bool {

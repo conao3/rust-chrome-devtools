@@ -37,12 +37,34 @@ struct FakeDevTools {
 struct FakeTarget {
     id: String,
     url: String,
+    history: Vec<String>,
+    history_index: usize,
+    nav_marker: Option<String>,
+}
+
+impl FakeTarget {
+    fn new(id: String, url: String) -> Self {
+        Self {
+            id,
+            history: vec![url.clone()],
+            url,
+            history_index: 0,
+            nav_marker: None,
+        }
+    }
 }
 
 struct FakeState {
     targets: Vec<FakeTarget>,
     markers: HashMap<String, String>,
     file_input_calls: Vec<(String, Vec<String>)>,
+    dialog_watchers: usize,
+    pending_dialogs: Vec<(String, String)>,
+    handled_dialogs: Vec<(String, bool)>,
+    init_scripts: Vec<String>,
+    removed_init_scripts: Vec<String>,
+    reloads: Vec<bool>,
+    mouse_clicks: Vec<(String, f64, f64)>,
 }
 
 impl FakeDevTools {
@@ -73,6 +95,22 @@ impl FakeDevTools {
 
     fn file_input_calls(&self) -> Vec<(String, Vec<String>)> {
         self.state.lock().unwrap().file_input_calls.clone()
+    }
+
+    fn dialog_watcher_count(&self) -> usize {
+        self.state.lock().unwrap().dialog_watchers
+    }
+
+    fn queue_dialog(&self, target_id: &str, dialog_type: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_dialogs
+            .push((target_id.to_string(), dialog_type.to_string()));
+    }
+
+    fn handled_dialogs(&self) -> Vec<(String, bool)> {
+        self.state.lock().unwrap().handled_dialogs.clone()
     }
 }
 
@@ -485,12 +523,19 @@ fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop);
     let state = Arc::new(Mutex::new(FakeState {
-        targets: vec![FakeTarget {
-            id: "FAKETARGET1".to_string(),
-            url: "about:blank".to_string(),
-        }],
+        targets: vec![FakeTarget::new(
+            "FAKETARGET1".to_string(),
+            "about:blank".to_string(),
+        )],
         markers: HashMap::new(),
         file_input_calls: Vec::new(),
+        dialog_watchers: 0,
+        pending_dialogs: Vec::new(),
+        handled_dialogs: Vec::new(),
+        init_scripts: Vec::new(),
+        removed_init_scripts: Vec::new(),
+        reloads: Vec::new(),
+        mouse_clicks: Vec::new(),
     }));
     let state_for_thread = Arc::clone(&state);
     let handle = thread::spawn(move || {
@@ -550,6 +595,15 @@ fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
                 // loop on a single connection would leave subsequent /json requests unread.
                 let state = Arc::clone(&state_for_thread);
                 thread::spawn(move || handle_fake_cdp(stream, state, target_id));
+            } else if let Some(close_id) = path.strip_prefix("/json/close/") {
+                state_for_thread
+                    .lock()
+                    .unwrap()
+                    .targets
+                    .retain(|target| target.id != close_id);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nTarget is closing",
+                );
             } else if let Some(url) = request
                 .strip_prefix("PUT /json/new?")
                 .and_then(|rest| rest.split_whitespace().next())
@@ -558,10 +612,11 @@ fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
                     "FAKENEW{}",
                     state_for_thread.lock().unwrap().targets.len() + 1
                 );
-                state_for_thread.lock().unwrap().targets.push(FakeTarget {
-                    id: id.clone(),
-                    url: url.to_string(),
-                });
+                state_for_thread
+                    .lock()
+                    .unwrap()
+                    .targets
+                    .push(FakeTarget::new(id.clone(), url.to_string()));
                 let body = format!(r#"{{"id":"{id}","type":"page","url":"{url}","title":""}}"#);
                 let _ = stream.write_all(
                     format!(
@@ -576,7 +631,7 @@ fn spawn_fake_devtools_on(listener: TcpListener) -> FakeDevTools {
                     .lock()
                     .unwrap()
                     .targets
-                    .push(FakeTarget { id, url });
+                    .push(FakeTarget::new(id, url));
                 respond_fake_ok(&mut stream);
             } else if let Some(query) = path.strip_prefix("/__fake/marker?") {
                 let (id, value) = fake_query_pair(query, "id", "value");
@@ -608,8 +663,45 @@ fn respond_fake_ok(stream: &mut TcpStream) {
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
 }
 
+fn pop_next_dialog(state: &Arc<Mutex<FakeState>>, target_id: &str) -> Option<String> {
+    let mut guard = state.lock().unwrap();
+    let pos = guard
+        .pending_dialogs
+        .iter()
+        .position(|(tid, _)| tid == target_id)?;
+    Some(guard.pending_dialogs.remove(pos).1)
+}
+
+fn send_dialog_event(stream: &mut TcpStream, dialog_type: &str) -> bool {
+    let event = serde_json::json!({
+        "method": "Page.javascriptDialogOpening",
+        "params": {
+            "type": dialog_type,
+            "message": format!("fake {dialog_type}")
+        }
+    })
+    .to_string();
+    write_fake_ws_text(stream, &event).is_ok()
+}
+
 fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_id: String) {
-    while let Ok(text) = read_fake_ws_text(&mut stream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let mut is_dialog_watcher = false;
+    let mut dialog_open = false;
+    loop {
+        if is_dialog_watcher && !dialog_open {
+            if let Some(dialog_type) = pop_next_dialog(&state, &target_id) {
+                if !send_dialog_event(&mut stream, &dialog_type) {
+                    break;
+                }
+                dialog_open = true;
+            }
+        }
+        let text = match read_fake_ws_text(&mut stream) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(_) => break,
+        };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
@@ -661,9 +753,168 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
                     }
                 })
             }
+            "Page.enable" => {
+                if value.get("params").is_none() {
+                    is_dialog_watcher = true;
+                    state.lock().unwrap().dialog_watchers += 1;
+                }
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
+            "Page.handleJavaScriptDialog" => {
+                let accept = value["params"]["accept"].as_bool().unwrap_or(false);
+                dialog_open = false;
+                state
+                    .lock()
+                    .unwrap()
+                    .handled_dialogs
+                    .push((target_id.clone(), accept));
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let src = value["params"]["source"].as_str().unwrap_or("").to_string();
+                state.lock().unwrap().init_scripts.push(src);
+                serde_json::json!({
+                    "id": id,
+                    "result": {"identifier": "fake-init-1"}
+                })
+            }
+            "Page.removeScriptToEvaluateOnNewDocument" => {
+                let ident = value["params"]["identifier"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                state.lock().unwrap().removed_init_scripts.push(ident);
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
+            "Page.reload" => {
+                let ignore_cache = value["params"]["ignoreCache"].as_bool().unwrap_or(false);
+                let mut state = state.lock().unwrap();
+                state.reloads.push(ignore_cache);
+                if let Some(target) = state.targets.iter_mut().find(|t| t.id == target_id) {
+                    target.nav_marker = None;
+                }
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
+            "Page.getNavigationHistory" => {
+                let state = state.lock().unwrap();
+                let (current_index, entries) = state
+                    .targets
+                    .iter()
+                    .find(|t| t.id == target_id)
+                    .map(|t| {
+                        let entries: Vec<serde_json::Value> = t
+                            .history
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, u)| serde_json::json!({"id": (idx + 1) as i64, "url": u}))
+                            .collect();
+                        (t.history_index as i64, entries)
+                    })
+                    .unwrap_or((0, Vec::new()));
+                serde_json::json!({
+                    "id": id,
+                    "result": {
+                        "currentIndex": current_index,
+                        "entries": entries
+                    }
+                })
+            }
+            "Page.navigateToHistoryEntry" => {
+                let entry_id = value["params"]["entryId"].as_i64().unwrap_or(1);
+                let idx = (entry_id - 1).max(0) as usize;
+                let mut state = state.lock().unwrap();
+                if let Some(target) = state.targets.iter_mut().find(|t| t.id == target_id) {
+                    if let Some(url) = target.history.get(idx).cloned() {
+                        target.history_index = idx;
+                        target.url = url;
+                        target.nav_marker = None;
+                    }
+                }
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
+            "Page.printToPDF" => {
+                use base64::Engine;
+                serde_json::json!({
+                    "id": id,
+                    "result": {
+                        "data": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 fake-pdf\n")
+                    }
+                })
+            }
+            "Input.dispatchMouseEvent" => {
+                if value["params"]["type"] == "mousePressed" {
+                    let x = value["params"]["x"].as_f64().unwrap_or(0.0);
+                    let y = value["params"]["y"].as_f64().unwrap_or(0.0);
+                    state
+                        .lock()
+                        .unwrap()
+                        .mouse_clicks
+                        .push((target_id.clone(), x, y));
+                }
+                serde_json::json!({
+                    "id": id,
+                    "result": {}
+                })
+            }
             "Runtime.evaluate" => {
                 let expression = value["params"]["expression"].as_str().unwrap_or("");
-                let result_value = if expression.contains("getBoundingClientRect") {
+                let result_value = if let Some(token) = expression
+                    .strip_prefix("window.__cdtNavigation = '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    if let Some(target) = state
+                        .lock()
+                        .unwrap()
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.id == target_id)
+                    {
+                        target.nav_marker = Some(token.to_string());
+                    }
+                    serde_json::Value::Null
+                } else if expression
+                    .contains("document.readyState === 'complete' ? location.href : null")
+                {
+                    let state = state.lock().unwrap();
+                    match state.targets.iter().find(|t| t.id == target_id) {
+                        Some(target)
+                            if !expression.contains("window.__cdtNavigation")
+                                || target.nav_marker.is_none() =>
+                        {
+                            serde_json::json!(target.url)
+                        }
+                        _ => serde_json::Value::Null,
+                    }
+                } else if expression.contains("const els = (")
+                    && expression.contains("scrollIntoView")
+                {
+                    let label = if expression.contains("els[1]") {
+                        "Read Docs"
+                    } else {
+                        "Place Order"
+                    };
+                    serde_json::json!({"x": 42.0, "y": 84.0, "label": label, "disabled": false})
+                } else if expression.contains("querySelectorAll('a, button, input") {
+                    serde_json::json!([
+                        {"tag": "button", "type": "", "label": "Place Order", "href": "", "disabled": false},
+                        {"tag": "a", "type": "", "label": "Read Docs", "href": "https://example.test/docs", "disabled": false}
+                    ])
+                } else if expression.contains("getBoundingClientRect") {
                     serde_json::json!({"x": 100.0, "y": 200.0})
                 } else if expression.contains("__cdt_pin") {
                     match state.lock().unwrap().markers.remove(&target_id) {
@@ -707,7 +958,9 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
                 let declaration = value["params"]["functionDeclaration"]
                     .as_str()
                     .unwrap_or("");
-                let result_value = if declaration.contains("getBoundingClientRect") {
+                let result_value = if declaration.contains("JSON.stringify(this)") {
+                    serde_json::json!("{\"scriptMode\":true,\"answer\":42}")
+                } else if declaration.contains("getBoundingClientRect") {
                     serde_json::json!({"x": 100.0, "y": 200.0})
                 } else {
                     serde_json::json!(true)
@@ -730,21 +983,23 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
                     .iter_mut()
                     .find(|target| target.id == target_id)
                 {
+                    let next_idx = target.history_index + 1;
+                    target.history.truncate(next_idx);
+                    target.history.push(url.clone());
+                    target.history_index = next_idx;
                     target.url = url;
+                    target.nav_marker = None;
                 }
                 serde_json::json!({
                     "id": id,
-                    "result": {"frameId": "fake-frame"}
+                    "result": {"frameId": "fake-frame", "loaderId": "fake-loader"}
                 })
             }
             "Target.createTarget" => {
                 let url = value["params"]["url"].as_str().unwrap_or("").to_string();
                 let mut state = state.lock().unwrap();
                 let new_id = format!("FAKENATIVE{}", state.targets.len() + 1);
-                state.targets.push(FakeTarget {
-                    id: new_id.clone(),
-                    url,
-                });
+                state.targets.push(FakeTarget::new(new_id.clone(), url));
                 serde_json::json!({
                     "id": id,
                     "result": {"targetId": new_id}
@@ -766,11 +1021,20 @@ fn handle_fake_cdp(mut stream: TcpStream, state: Arc<Mutex<FakeState>>, target_i
     }
 }
 
-fn read_fake_ws_text(stream: &mut TcpStream) -> Result<String, String> {
+fn read_fake_ws_text(stream: &mut TcpStream) -> Result<Option<String>, String> {
     let mut head = [0_u8; 2];
-    stream
-        .read_exact(&mut head)
-        .map_err(|error| error.to_string())?;
+    match stream.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.to_string()),
+    }
     let opcode = head[0] & 0x0f;
     if opcode == 0x8 {
         return Err("closed".to_string());
@@ -805,7 +1069,9 @@ fn read_fake_ws_text(stream: &mut TcpStream) -> Result<String, String> {
             *byte ^= mask[index % 4];
         }
     }
-    String::from_utf8(payload).map_err(|error| error.to_string())
+    String::from_utf8(payload)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn write_fake_ws_text(stream: &mut TcpStream, text: &str) -> Result<(), String> {
@@ -814,9 +1080,12 @@ fn write_fake_ws_text(stream: &mut TcpStream, text: &str) -> Result<(), String> 
     frame.push(0x81);
     if payload.len() < 126 {
         frame.push(payload.len() as u8);
-    } else {
+    } else if payload.len() <= u16::MAX as usize {
         frame.push(126);
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
     }
     frame.extend_from_slice(payload);
     stream.write_all(&frame).map_err(|error| error.to_string())
@@ -4757,5 +5026,187 @@ fn select_page_is_error_does_not_rebind_session() {
     assert!(
         content_text(&click).contains("clicked page=2"),
         "click after failed select_page: {click}"
+    );
+}
+
+#[test]
+fn fake_devtools_exercises_dialog_watcher_and_six_native_tools_without_chrome() {
+    let mut env = TestEnv::new("native6_dialog");
+    env.start_daemon();
+    let session = env.create_session();
+
+    // 1. navigate_page (url + initScript, second url, back, forward, reload).
+    let (ok, batch, out) = env.run_json(&[
+        "mcp",
+        "run-batch",
+        "--profile",
+        "default",
+        "--session-id",
+        &session,
+        "--steps",
+        r#"[{"Type":"tool","Name":"navigate_page","Label":"nav1","Args":{"url":"https://one.test/","initScript":"window.__boot = 1;"}},{"Type":"tool","Name":"navigate_page","Label":"nav2","Args":{"url":"https://two.test/"}},{"Type":"tool","Name":"navigate_page","Label":"back","Args":{"type":"back"}},{"Type":"tool","Name":"navigate_page","Label":"fwd","Args":{"type":"forward"}},{"Type":"tool","Name":"navigate_page","Label":"reload","Args":{"type":"reload","ignoreCache":true}}]"#,
+    ]);
+    assert!(ok, "navigate_page batch failed: {out}");
+    let steps = batch["Steps"].as_array().unwrap();
+    assert!(
+        steps[0]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Successfully navigated to https://one.test/."),
+        "{steps:?}"
+    );
+    assert!(
+        steps[2]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Successfully navigated back to https://one.test/."),
+        "{steps:?}"
+    );
+    assert!(
+        steps[3]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Successfully navigated forward to https://two.test/."),
+        "{steps:?}"
+    );
+    assert!(
+        steps[4]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Successfully reloaded the page."),
+        "{steps:?}"
+    );
+    {
+        let st = env.devtools[0].state.lock().unwrap();
+        assert_eq!(st.init_scripts, vec!["window.__boot = 1;".to_string()]);
+        assert_eq!(st.removed_init_scripts, vec!["fake-init-1".to_string()]);
+        assert_eq!(st.reloads, vec![true]);
+    }
+
+    // Read the session's pinned target_id from list-sessions.
+    let (ok, listed, out) = env.run_json(&["session", "list-sessions", "--profile", "default"]);
+    assert!(ok, "list-sessions failed: {out}");
+    let target_id = listed["Sessions"][0]["TargetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. DialogWatcher automatically accepts alert/beforeunload and dismisses confirm/prompt.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while env.devtools[0].dialog_watcher_count() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "DialogWatcher never subscribed on target {target_id}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    for kind in ["alert", "confirm", "prompt", "beforeunload"] {
+        env.devtools[0].queue_dialog(&target_id, kind);
+    }
+
+    let wait_handled = Instant::now() + Duration::from_secs(3);
+    while env.devtools[0].handled_dialogs().len() < 4 {
+        assert!(
+            Instant::now() < wait_handled,
+            "DialogWatcher handled only {:?}",
+            env.devtools[0].handled_dialogs()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        env.devtools[0].handled_dialogs(),
+        vec![
+            (target_id.clone(), true),
+            (target_id.clone(), false),
+            (target_id.clone(), false),
+            (target_id.clone(), true),
+        ]
+    );
+
+    // 3. list_clickables, click_text, print_pdf_quiet, and evaluate_script (format=script, sourcePath, filePath).
+    let script_source_path = env.home.join("eval-input.js");
+    fs::write(&script_source_path, "({ scriptMode: true, answer: 42 })").unwrap();
+    let script_out_stem = env.home.join("eval-output.txt");
+    let expected_script_json = env.home.join("eval-output.json");
+    let pdf_path = env.home.join("page.pdf");
+
+    let tool_steps = serde_json::json!([
+        {
+            "Type": "tool",
+            "Name": "list_clickables",
+            "Label": "list",
+            "Args": { "filter": "order" }
+        },
+        {
+            "Type": "tool",
+            "Name": "click_text",
+            "Label": "click",
+            "Args": { "text": "Place Order", "exact": true }
+        },
+        {
+            "Type": "tool",
+            "Name": "print_pdf_quiet",
+            "Label": "pdf",
+            "Args": { "filePath": pdf_path, "landscape": true, "scale": 1.2 }
+        },
+        {
+            "Type": "tool",
+            "Name": "evaluate_script",
+            "Label": "eval",
+            "Args": {
+                "sourcePath": script_source_path,
+                "format": "script",
+                "filePath": script_out_stem,
+                "waitForStableDom": false
+            }
+        },
+        {
+            "Type": "tool",
+            "Name": "close_page_quiet",
+            "Label": "close",
+            "Args": {}
+        }
+    ]);
+    let (ok, batch2, out2) = env.run_json(&[
+        "mcp",
+        "run-batch",
+        "--profile",
+        "default",
+        "--session-id",
+        &session,
+        "--steps",
+        &tool_steps.to_string(),
+    ]);
+    assert!(ok, "native tools batch failed: {out2}");
+    let s2 = batch2["Steps"].as_array().unwrap();
+    assert!(
+        s2[0]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1. [button] \"Place Order\""),
+        "{s2:?}"
+    );
+    assert!(
+        s2[1]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("clicked \"Place Order\" at (42, 84)"),
+        "{s2:?}"
+    );
+    assert_eq!(fs::read(&pdf_path).unwrap(), b"%PDF-1.4 fake-pdf\n");
+    assert_eq!(
+        fs::read_to_string(&expected_script_json).unwrap(),
+        "{\"scriptMode\":true,\"answer\":42}"
+    );
+    assert!(
+        s2[4]["Result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("closed page target {target_id}")),
+        "{s2:?}"
+    );
+    assert!(
+        !env.devtools[0].target_ids().contains(&target_id),
+        "close_page_quiet should remove target from FakeDevTools"
     );
 }

@@ -773,22 +773,27 @@ fn session_value_turns_daemon_fields_into_pascal_case() {
 
 #[test]
 fn expand_home_resolves_tilde_paths() {
-    let prev = env::var("HOME").ok();
-    env::set_var("HOME", "/tmp/fakehome");
-    assert_eq!(expand_home("~").unwrap(), PathBuf::from("/tmp/fakehome"));
+    use std::ffi::OsStr;
+
+    let fake_home = Some(OsStr::new("/tmp/fakehome"));
     assert_eq!(
-        expand_home("~/foo").unwrap(),
+        expand_home_with("~", fake_home).unwrap(),
+        PathBuf::from("/tmp/fakehome")
+    );
+    assert_eq!(
+        expand_home_with("~/foo", fake_home).unwrap(),
         PathBuf::from("/tmp/fakehome/foo")
     );
     assert_eq!(
-        expand_home("/abs/path").unwrap(),
+        expand_home_with("/abs/path", fake_home).unwrap(),
         PathBuf::from("/abs/path")
     );
-    if let Some(value) = prev {
-        env::set_var("HOME", value);
-    } else {
-        env::remove_var("HOME");
-    }
+    assert_eq!(
+        expand_home_with("/abs/path", None).unwrap(),
+        PathBuf::from("/abs/path")
+    );
+    assert!(expand_home_with("~", None).is_err());
+    assert!(expand_home_with("~/foo", Some(OsStr::new(""))).is_err());
 }
 
 #[test]
@@ -1004,22 +1009,11 @@ fn roots_list_response_exposes_home_and_tmp_roots() {
 
 #[test]
 fn timeout_from_env_parses_override_and_falls_back() {
-    env::remove_var("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS");
-    assert_eq!(
-        timeout_from_env("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS", 42),
-        Duration::from_secs(42)
-    );
-    env::set_var("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS", "7");
-    assert_eq!(
-        timeout_from_env("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS", 42),
-        Duration::from_secs(7)
-    );
-    env::set_var("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS", "abc");
-    assert_eq!(
-        timeout_from_env("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS", 42),
-        Duration::from_secs(42)
-    );
-    env::remove_var("CHROME_DEVTOOLS_TEST_TIMEOUT_SECS");
+    assert_eq!(timeout_from_value(None, 42), Duration::from_secs(42));
+    assert_eq!(timeout_from_value(Some("7"), 42), Duration::from_secs(7));
+    assert_eq!(timeout_from_value(Some("0"), 42), Duration::from_secs(0));
+    assert_eq!(timeout_from_value(Some("abc"), 42), Duration::from_secs(42));
+    assert_eq!(timeout_from_value(Some(""), 42), Duration::from_secs(42));
 }
 
 #[test]
@@ -2688,4 +2682,648 @@ fn mcp_version_pin_stays_synchronized_across_daemon_nix_and_skill_docs() {
         skill_doc.contains(&expected_skill),
         "SKILL.md does not contain {expected_skill:?}"
     );
+}
+
+#[test]
+fn cdp_websocket_handles_16bit_and_64bit_extended_frames_in_both_directions() {
+    use crate::cdp::CdpClient;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let payload_16 = "x".repeat(4_096);
+    let payload_64 = "y".repeat(70_000);
+    let expected_16 = payload_16.clone();
+    let expected_64 = payload_64.clone();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let req = read_http_headers(&mut stream);
+        assert!(req.contains("Upgrade: websocket"), "{req}");
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+
+        for expected_tag in [&expected_16, &expected_64] {
+            let mut head = [0_u8; 2];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], 0x81);
+            assert_ne!(head[1] & 0x80, 0, "client frame must be masked");
+            let len_code = head[1] & 0x7f;
+            let len = if len_code == 126 {
+                let mut ext = [0_u8; 2];
+                stream.read_exact(&mut ext).unwrap();
+                u16::from_be_bytes(ext) as usize
+            } else if len_code == 127 {
+                let mut ext = [0_u8; 8];
+                stream.read_exact(&mut ext).unwrap();
+                u64::from_be_bytes(ext) as usize
+            } else {
+                len_code as usize
+            };
+            if expected_tag.len() > 65_535 {
+                assert_eq!(len_code, 127);
+            } else {
+                assert_eq!(len_code, 126);
+            }
+            let mut mask = [0_u8; 4];
+            stream.read_exact(&mut mask).unwrap();
+            let mut data = vec![0_u8; len];
+            stream.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let msg: serde_json::Value =
+                serde_json::from_str(&String::from_utf8(data).unwrap()).unwrap();
+            assert_eq!(msg["params"]["blob"].as_str().unwrap(), expected_tag);
+            let reply = serde_json::json!({
+                "id": msg["id"],
+                "result": { "echo": expected_tag }
+            })
+            .to_string();
+            stream
+                .write_all(&build_server_ws_frame(true, 0x1, reply.as_bytes()))
+                .unwrap();
+        }
+    });
+
+    let mut client = CdpClient::connect(port, "/devtools/page/T1").unwrap();
+    let res_16 = client
+        .call(serde_json::json!({"method": "Test.echo16", "params": {"blob": payload_16}}))
+        .unwrap();
+    assert_eq!(res_16["result"]["echo"].as_str().unwrap().len(), 4_096);
+
+    let res_64 = client
+        .call(serde_json::json!({"method": "Test.echo64", "params": {"blob": payload_64}}))
+        .unwrap();
+    assert_eq!(res_64["result"]["echo"].as_str().unwrap().len(), 70_000);
+    server.join().unwrap();
+}
+
+#[test]
+fn frame_locate_and_click_point_traverse_same_origin_and_cross_origin_iframes_on_mock_cdp() {
+    use crate::cdp::CdpClient;
+    use crate::frame;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let released =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Option<String>, String)>::new()));
+    let released_server = std::sync::Arc::clone(&released);
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_headers(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+
+        loop {
+            let mut head = [0_u8; 2];
+            if stream.read_exact(&mut head).is_err() {
+                break;
+            }
+            if head[0] & 0x0f == 0x8 {
+                break;
+            }
+            let mut len = (head[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut ext = [0_u8; 2];
+                stream.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0_u8; 8];
+                stream.read_exact(&mut ext).unwrap();
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0_u8; 4];
+            stream.read_exact(&mut mask).unwrap();
+            let mut data = vec![0_u8; len];
+            stream.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let msg: serde_json::Value =
+                serde_json::from_str(&String::from_utf8(data).unwrap()).unwrap();
+            let id = msg["id"].clone();
+            let session_id = msg
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let method = msg["method"].as_str().unwrap_or("");
+            assert_ne!(
+                method, "Target.getTargets",
+                "enter_frame must not issue unused Target.getTargets"
+            );
+
+            let mut reply = match method {
+                "Runtime.evaluate" => {
+                    let expr = msg["params"]["expression"].as_str().unwrap_or("");
+                    let ctx = msg["params"].get("contextId").and_then(|c| c.as_i64());
+                    if expr.contains("iframe#same") {
+                        assert_eq!(session_id, None);
+                        assert_eq!(ctx, None);
+                        serde_json::json!({"id": id, "result": {"result": {"objectId": "obj-same-iframe"}}})
+                    } else if expr.contains("iframe#oop") {
+                        assert_eq!(session_id, None);
+                        assert_eq!(ctx, Some(77));
+                        serde_json::json!({"id": id, "result": {"result": {"objectId": "obj-oop-iframe"}}})
+                    } else if expr.contains("button#pay") {
+                        assert_eq!(session_id.as_deref(), Some("oop-sess-1"));
+                        assert_eq!(ctx, None);
+                        serde_json::json!({"id": id, "result": {"result": {"objectId": "obj-pay-btn"}}})
+                    } else {
+                        serde_json::json!({"id": id, "result": {"result": {"value": {"url": "https://frame.test/", "iframes": []}}}})
+                    }
+                }
+                "DOM.describeNode" => {
+                    let obj = msg["params"]["objectId"].as_str().unwrap_or("");
+                    let frame_id = match obj {
+                        "obj-same-iframe" => "FRAME_SAME",
+                        "obj-oop-iframe" => "FRAME_OOP",
+                        other => panic!("unexpected describeNode objectId: {other}"),
+                    };
+                    serde_json::json!({"id": id, "result": {"node": {"nodeName": "IFRAME", "frameId": frame_id}}})
+                }
+                "Target.attachToTarget" => {
+                    let target = msg["params"]["targetId"].as_str().unwrap_or("");
+                    if target == "FRAME_SAME" {
+                        serde_json::json!({"id": id, "error": {"code": -32602, "message": "No target with given id found"}})
+                    } else if target == "FRAME_OOP" {
+                        serde_json::json!({"id": id, "result": {"sessionId": "oop-sess-1"}})
+                    } else {
+                        panic!("unexpected attachToTarget: {target}");
+                    }
+                }
+                "Page.createIsolatedWorld" => {
+                    assert_eq!(msg["params"]["frameId"], "FRAME_SAME");
+                    serde_json::json!({"id": id, "result": {"executionContextId": 77}})
+                }
+                "Runtime.callFunctionOn" => {
+                    let obj = msg["params"]["objectId"].as_str().unwrap_or("");
+                    let decl = msg["params"]["functionDeclaration"].as_str().unwrap_or("");
+                    let val = if decl.contains("scrollIntoView") {
+                        serde_json::Value::Null
+                    } else if decl.contains("clientLeft") {
+                        match obj {
+                            "obj-same-iframe" => serde_json::json!({"x": 10.0, "y": 20.0}),
+                            "obj-oop-iframe" => serde_json::json!({"x": 30.0, "y": 40.0}),
+                            other => panic!("unexpected hop origin objectId: {other}"),
+                        }
+                    } else {
+                        assert_eq!(obj, "obj-pay-btn");
+                        assert_eq!(session_id.as_deref(), Some("oop-sess-1"));
+                        serde_json::json!({"x": 5.0, "y": 8.0})
+                    };
+                    serde_json::json!({"id": id, "result": {"result": {"value": val}}})
+                }
+                "Runtime.releaseObject" => {
+                    let obj = msg["params"]["objectId"].as_str().unwrap_or("").to_string();
+                    released_server
+                        .lock()
+                        .unwrap()
+                        .push((session_id.clone(), obj));
+                    serde_json::json!({"id": id, "result": {}})
+                }
+                other => panic!("unexpected CDP method in frame test: {other}"),
+            };
+            if let Some(sid) = session_id {
+                reply["sessionId"] = serde_json::Value::String(sid);
+            }
+            stream
+                .write_all(&build_server_ws_frame(
+                    true,
+                    0x1,
+                    reply.to_string().as_bytes(),
+                ))
+                .unwrap();
+        }
+    });
+
+    let mut client = CdpClient::connect(port, "/devtools/page/T_FRAME").unwrap();
+    let located = frame::locate(&mut client, "iframe#same >>> iframe#oop >>> button#pay").unwrap();
+    let (x, y) = frame::click_point(&mut client, &located).unwrap();
+    // Top viewport coordinates = same-origin iframe (10, 20) + OOP iframe (30, 40) + button center (5, 8).
+    assert_eq!((x, y), (45.0, 68.0));
+    located.release(&mut client);
+    drop(client);
+    server.join().unwrap();
+
+    let released_items = released.lock().unwrap().clone();
+    assert_eq!(
+        released_items,
+        vec![
+            (None, "obj-same-iframe".to_string()),
+            (None, "obj-oop-iframe".to_string()),
+            (Some("oop-sess-1".to_string()), "obj-pay-btn".to_string()),
+        ]
+    );
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    fn range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    fn next_bool(&mut self) -> bool {
+        self.next_u64() & 1 == 1
+    }
+
+    fn hostile_string(&mut self, min_len: usize, max_len: usize) -> String {
+        const TOKENS: &[&str] = &[
+            "a",
+            "Z",
+            "0",
+            " ",
+            "  ",
+            "\t",
+            "\n",
+            "\r",
+            "\r\n",
+            "\0",
+            "\x07",
+            "\x1b",
+            "%",
+            "%20",
+            "%25",
+            "%0A",
+            "%ZZ",
+            "=",
+            ",",
+            "\"",
+            "\\",
+            "{",
+            "}",
+            "[",
+            "]",
+            "owned=false",
+            "page=999",
+            "target_id=SPOOF",
+            "error=fake",
+            "本文",
+            "日本語",
+            "🧪",
+        ];
+        let target_tokens = min_len + self.range(max_len.saturating_sub(min_len) + 1);
+        let mut out = String::new();
+        for _ in 0..target_tokens {
+            out.push_str(TOKENS[self.range(TOKENS.len())]);
+        }
+        if min_len > 0 && out.is_empty() {
+            out.push('x');
+        }
+        out
+    }
+
+    fn arbitrary_json(&mut self, depth: usize) -> serde_json::Value {
+        if depth == 0 {
+            return match self.range(6) {
+                0 => serde_json::Value::Null,
+                1 => serde_json::Value::Bool(self.next_bool()),
+                2 => serde_json::json!(self.next_u64() % 100_000),
+                3 => serde_json::Value::String(self.hostile_string(0, 6)),
+                4 => serde_json::json!([]),
+                _ => serde_json::json!({}),
+            };
+        }
+        match self.range(6) {
+            0 => serde_json::Value::Null,
+            1 => serde_json::Value::Bool(self.next_bool()),
+            2 => serde_json::json!((self.next_u64() % 10_000) as i64 - 5_000),
+            3 => serde_json::Value::String(self.hostile_string(0, 8)),
+            4 => {
+                let len = self.range(4);
+                let items: Vec<serde_json::Value> =
+                    (0..len).map(|_| self.arbitrary_json(depth - 1)).collect();
+                serde_json::Value::Array(items)
+            }
+            _ => {
+                let len = self.range(4);
+                let mut map = serde_json::Map::new();
+                for idx in 0..len {
+                    let key = if self.next_bool() {
+                        format!("k{idx}_{}", self.hostile_string(0, 4))
+                    } else {
+                        self.hostile_string(0, 4)
+                    };
+                    map.insert(key, self.arbitrary_json(depth - 1));
+                }
+                serde_json::Value::Object(map)
+            }
+        }
+    }
+}
+
+#[test]
+fn pbt_format_session_line_and_control_error_roundtrip_arbitrary_strings() {
+    use crate::cli::session_value;
+    use crate::router::{
+        SessionState, decode_control_error, format_control_error_line, format_session_line,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let mut rng = SplitMix64::new(0xC0DE_CAFE_2026_0901);
+    for case_idx in 0..500 {
+        let id = format!("sess-{:016x}", rng.next_u64());
+        let created_secs = rng.next_u64() % 2_000_000_000;
+        let last_used_secs = created_secs + (rng.next_u64() % 10_000);
+        let owned = rng.next_bool();
+        let owner_pid = rng
+            .next_bool()
+            .then(|| (rng.next_u64() % 65_535) as u32 + 1);
+        let page_id = rng.next_bool().then(|| rng.next_u64() % 1_000);
+        let page_created_by_daemon = rng.next_bool();
+        let page_url = rng.next_bool().then(|| rng.hostile_string(1, 12));
+        let target_id = rng.next_bool().then(|| rng.hostile_string(1, 10));
+        let snapshot_epoch = rng.next_u64() % 100_000;
+
+        let state = SessionState {
+            id: id.clone(),
+            created_at: UNIX_EPOCH + Duration::from_secs(created_secs),
+            last_used_at: UNIX_EPOCH + Duration::from_secs(last_used_secs),
+            owned,
+            owner_pid,
+            owned_since: None,
+            page_id,
+            page_created_by_daemon,
+            page_url: page_url.clone(),
+            target_id: target_id.clone(),
+            dialog_watcher: None,
+            snapshot_epoch,
+            uid_bindings: std::collections::HashMap::new(),
+        };
+
+        let wire = format_session_line(&state);
+        assert!(
+            !wire.contains('\n') && !wire.contains('\r'),
+            "case {case_idx}: multiline session wire: {wire:?}"
+        );
+        let decoded = session_value(&wire);
+        assert_eq!(decoded["SessionId"], id, "case {case_idx}");
+        assert_eq!(decoded["Created"], created_secs, "case {case_idx}");
+        assert_eq!(decoded["LastUsed"], last_used_secs, "case {case_idx}");
+        assert_eq!(decoded["Owned"], owned, "case {case_idx}");
+        assert_eq!(
+            decoded["OwnerPid"],
+            owner_pid
+                .map(serde_json::Value::from)
+                .unwrap_or(serde_json::Value::Null),
+            "case {case_idx}"
+        );
+        assert_eq!(
+            decoded["Page"],
+            page_id
+                .map(serde_json::Value::from)
+                .unwrap_or(serde_json::Value::Null),
+            "case {case_idx}"
+        );
+        assert_eq!(
+            decoded["PageCreatedByDaemon"], page_created_by_daemon,
+            "case {case_idx}"
+        );
+        assert_eq!(
+            decoded["PageUrl"],
+            page_url
+                .clone()
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+            "case {case_idx}: wire={wire:?}"
+        );
+        assert_eq!(
+            decoded["TargetId"],
+            target_id
+                .clone()
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+            "case {case_idx}: wire={wire:?}"
+        );
+        assert_eq!(decoded["SnapshotEpoch"], snapshot_epoch, "case {case_idx}");
+
+        let err_msg = rng.hostile_string(0, 14);
+        let err_wire = format_control_error_line(&err_msg);
+        assert!(
+            !err_wire.contains('\n') && !err_wire.contains('\r'),
+            "case {case_idx}: multiline error wire: {err_wire:?}"
+        );
+        assert_eq!(
+            decode_control_error(&err_wire).as_deref(),
+            Some(err_msg.as_str()),
+            "case {case_idx}"
+        );
+    }
+}
+
+#[test]
+fn pbt_parse_shorthand_step_never_panics_and_matches_json_steps() {
+    use crate::batch::{parse_shorthand_step, parse_steps};
+
+    let mut rng = SplitMix64::new(0xB47C_4000_2026_0902);
+
+    // 1. Arbitrary hostile inputs never panic.
+    for _ in 0..500 {
+        let raw = rng.hostile_string(0, 20);
+        let _ = parse_shorthand_step(&raw);
+        let _ = parse_steps(&[raw]);
+    }
+
+    // 2. Valid shorthand steps parse identically to their JSON step objects.
+    const TOOLS: &[&str] = &[
+        "goto",
+        "evaluate_script",
+        "take_snapshot",
+        "click_selector",
+        "navigate_page",
+    ];
+    const LABELS: &[&str] = &["step1", "nav_check", "title-read", "snap_0"];
+    for case_idx in 0..300 {
+        let (json_step, shorthand) = if rng.next_bool() {
+            let tool = TOOLS[rng.range(TOOLS.len())];
+            let args_val = serde_json::json!({
+                "query": rng.hostile_string(0, 8),
+                "nested": [rng.hostile_string(0, 5), {"eq": "a=b,c=d"}],
+                "flag": rng.next_bool(),
+            });
+            let mut obj = serde_json::Map::new();
+            let mut parts = vec![
+                "Type=tool".to_string(),
+                format!("Name={tool}"),
+                format!("Args={}", serde_json::to_string(&args_val).unwrap()),
+            ];
+            obj.insert("Type".to_string(), serde_json::json!("tool"));
+            obj.insert("Name".to_string(), serde_json::json!(tool));
+            obj.insert("Args".to_string(), args_val);
+            if rng.next_bool() {
+                let label = LABELS[rng.range(LABELS.len())];
+                parts.push(format!("Label={label}"));
+                obj.insert("Label".to_string(), serde_json::json!(label));
+            }
+            if rng.next_bool() {
+                let policy = if rng.next_bool() { "continue" } else { "stop" };
+                parts.push(format!("OnError={policy}"));
+                obj.insert("OnError".to_string(), serde_json::json!(policy));
+            }
+            (serde_json::Value::Object(obj), parts.join(","))
+        } else {
+            let ms = rng.next_u64() % 60_000;
+            let mut obj = serde_json::Map::new();
+            let mut parts = vec!["Type=sleep_ms".to_string(), format!("Ms={ms}")];
+            obj.insert("Type".to_string(), serde_json::json!("sleep_ms"));
+            obj.insert("Ms".to_string(), serde_json::json!(ms));
+            if rng.next_bool() {
+                let label = LABELS[rng.range(LABELS.len())];
+                parts.push(format!("Label={label}"));
+                obj.insert("Label".to_string(), serde_json::json!(label));
+            }
+            (serde_json::Value::Object(obj), parts.join(", "))
+        };
+
+        let from_shorthand = parse_steps(std::slice::from_ref(&shorthand))
+            .unwrap_or_else(|err| panic!("case {case_idx} failed on {shorthand}: {err}"));
+        let from_json = parse_steps(&[json_step.to_string()]).unwrap();
+        assert_eq!(from_shorthand, from_json, "case {case_idx}: {shorthand}");
+    }
+}
+
+#[test]
+fn pbt_output_table_closes_borders_and_matches_display_widths_for_arbitrary_json() {
+    use crate::output::{OutputFormat, Response, render};
+
+    let mut rng = SplitMix64::new(0x7AB1_E000_2026_0903);
+    for _ in 0..400 {
+        let title = rng.hostile_string(0, 8);
+        let value = rng.arbitrary_json(3);
+        let rendered = render(&title, Response { value, text: None }, OutputFormat::Table).unwrap();
+        for ch in rendered.chars() {
+            assert!(
+                ch == '\n' || !ch.is_control(),
+                "unexpected control character {ch:?} in table:\n{rendered}"
+            );
+        }
+        crate::output::tests::assert_closed_table_blocks(&rendered);
+    }
+}
+
+#[test]
+fn pbt_gate_enforces_reader_writer_exclusion_and_liveness() {
+    use crate::mcp::{Gate, Queue};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut master_rng = SplitMix64::new(0x6A7E_5AFE_2026_0904);
+    for schedule in 0..30 {
+        let gate = Arc::new(Gate::default());
+        let active_readers = Arc::new(AtomicUsize::new(0));
+        let active_writers = Arc::new(AtomicUsize::new(0));
+        let close_midway = schedule % 5 == 4;
+        let mut handles = Vec::new();
+
+        for worker in 0..6 {
+            let seed = master_rng.next_u64() ^ ((worker as u64) << 16);
+            let gate = Arc::clone(&gate);
+            let active_readers = Arc::clone(&active_readers);
+            let active_writers = Arc::clone(&active_writers);
+            handles.push(std::thread::spawn(move || {
+                let mut rng = SplitMix64::new(seed);
+                for step in 0..12 {
+                    if close_midway && worker == 0 && step == 6 {
+                        gate.close();
+                    }
+                    let queue = match rng.range(3) {
+                        0 => Queue::Page,
+                        1 => Queue::Context,
+                        _ => Queue::None,
+                    };
+                    let timeout = Duration::from_millis(1 + (rng.next_u64() % 15));
+                    if let Ok(ticket) = Gate::enter(&gate, queue, timeout) {
+                        match queue {
+                            Queue::Page => {
+                                let prev = active_readers.fetch_add(1, Ordering::SeqCst);
+                                let _ = prev;
+                                assert_eq!(
+                                    active_writers.load(Ordering::SeqCst),
+                                    0,
+                                    "Page reader admitted while Context writer active"
+                                );
+                                if rng.next_bool() {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(Duration::from_micros(
+                                        50 + (rng.next_u64() % 400),
+                                    ));
+                                }
+                                assert_eq!(
+                                    active_writers.load(Ordering::SeqCst),
+                                    0,
+                                    "Context writer entered while Page reader active"
+                                );
+                                active_readers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            Queue::Context => {
+                                let prev_w = active_writers.fetch_add(1, Ordering::SeqCst);
+                                assert_eq!(prev_w, 0, "two Context writers active simultaneously");
+                                assert_eq!(
+                                    active_readers.load(Ordering::SeqCst),
+                                    0,
+                                    "Context writer admitted while Page readers active"
+                                );
+                                if rng.next_bool() {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(Duration::from_micros(
+                                        50 + (rng.next_u64() % 400),
+                                    ));
+                                }
+                                assert_eq!(
+                                    active_readers.load(Ordering::SeqCst),
+                                    0,
+                                    "Page reader entered while Context writer active"
+                                );
+                                active_writers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            Queue::None => {
+                                std::thread::yield_now();
+                            }
+                        }
+                        drop(ticket);
+                    }
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(active_readers.load(Ordering::SeqCst), 0);
+        assert_eq!(active_writers.load(Ordering::SeqCst), 0);
+        let (readers, writer, waiting_writers, closed) = gate.snapshot_state();
+        assert_eq!(readers, 0, "schedule {schedule}");
+        assert!(!writer, "schedule {schedule}");
+        assert_eq!(waiting_writers, 0, "schedule {schedule}");
+        assert_eq!(closed, close_midway, "schedule {schedule}");
+    }
 }
