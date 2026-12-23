@@ -36,7 +36,7 @@ The supervisor's command line holds neither `--user-data-dir` nor `--remote-debu
 
 ## Finding the profile's Chrome
 
-The running-Chrome scan and `profile stop-profile` match `--user-data-dir=<dir>` as a whole argument (`cmdline_has_arg`, and an escaped `pkill -f` pattern ending in `( |$)`), so a profile never matches the Chrome of a profile whose directory merely starts with the same path (`conao3` and `conao3-screen`).
+The running-Chrome scan and `profile stop-profile` match `--user-data-dir=<dir>` as a whole argument (`cmdline_has_arg`, and an escaped `pkill -f` pattern ending in `( |$)`), so a profile never matches the Chrome of a profile whose directory merely starts with the same path (`work` and `work-screen`).
 
 ## Display detection
 

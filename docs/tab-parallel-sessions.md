@@ -148,22 +148,20 @@ The page close policy should preserve the last browser tab rule used by MCP's `c
 
 ## Control protocol additions
 
-Possible daemon control commands:
+Implemented daemon control commands for session page state:
 
 | Command | Response |
 |---------|----------|
-| `session_page session=<id>` | `session=<id> page=<id> url=<url>` |
-| `session_attach session=<id> page=<id>` | `session=<id> page=<id>` |
-| `session_new_page session=<id> url=<url> background=<bool>` | `session=<id> page=<id> url=<url>` |
-| `session_release_page session=<id>` | `session=<id> page=` |
+| `session_page session=<id>` | `session=<id> page=<id>` |
+| `session_attach session=<id> page=<id>` | `session=<id> page=<id>` or `error=<message>` |
 
-The existing `session_list` line can append `page=<id>` and `url=<url>` once page ownership exists.
+The `session_list` and `session_create` lines include `page=<id>`, `page_created_by_daemon=<bool>`, `page_url=<encoded-url>`, `target_id=<encoded-target>`, and `snapshot_epoch=<u64>`.
 
 ## Implementation phases
 
 ### Phase 1: MCP page id routing
 
-Start MCP with `--pageIdRouting`. Teach the router to rewrite `tools/list` schemas, inject `pageId`, and keep a session page id.
+Implemented. The daemon starts MCP with `--pageIdRouting` and `--experimentalStructuredContent`, strips `pageId` from `tools/list` schemas for page-scoped tools, injects `pageId`, and tracks each session's page and CDP target id.
 
 Acceptance checks:
 
@@ -192,13 +190,16 @@ Acceptance checks:
 - An attached page stays open when its session expires.
 - `daemon get-daemon-status` reports active sessions, page ids, and MCP requests in flight (`McpRequestsInFlight`).
 
+## Resolved design choices
+
+- `tools/list` schema rewriting (`pageId` removal on page-scoped tools, daemon-native tool injection, and `disabled_tools` filtering) is enabled by default on the daemon.
+- `--experimentalStructuredContent` is enabled on the daemon-owned MCP process so page lists and structured tool results are parsed reliably.
+- Long-running or profile-disruptive tools (`take_screenshot`, `wait_for`, `lighthouse_audit`, `take_heapsnapshot`, `performance_*`, `screencast_*`, `resize_page`, `open_devtools`, `reveal_in_devtools`) are hidden by default via `disabled_tools` with CDP-native replacements, while remaining heavy tools (`take_snapshot`) use `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`.
+
 ## Open questions
 
-- Whether `new_page` should always replace a session's page or support multiple pages per session.
-- Whether `close_page` should accept an explicit page id from clients or only close the session page.
-- Whether `tools/list` schema rewriting should be default or gated behind a daemon capability flag.
-- Whether `--experimentalStructuredContent` should be enabled for the daemon so page lists can be parsed from structured data instead of text.
-- Whether long-running calls such as `wait_for`, performance tracing, and screencast need per-tool scheduling rules.
+- Whether a single session should eventually own multiple pages instead of `new_page` replacing the session's active page binding.
+- Whether `close_page` with an explicit `pageId` belonging to another active session should be rejected at the router boundary.
 - Whether profile-level tools should require an exclusive profile lock mode.
 
 ## Operational rule for agents

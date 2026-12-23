@@ -8,16 +8,16 @@
 No snapshot found for page 1
 ```
 
-Profile-level Chrome isolation is still useful, but it is not enough for concurrent agents. Multiple Hermes agents can attach to the same Chrome profile and accidentally depend on the selected page, active tab, or the MCP process-local snapshot cache.
+Profile-level Chrome isolation is still useful, but it is not enough for concurrent agents. Multiple coding agents can attach to the same Chrome profile and accidentally depend on the selected page, active tab, or the MCP process-local snapshot cache.
 
 ## Direction
 
 Use a long-lived broker per Chrome profile.
 
 ```text
-Hermes agent A \
-Hermes agent B  -> chrome-devtools daemon --profile conao3 -> one Chrome profile
-Hermes agent C /
+Coding agent A \
+Coding agent B  -> chrome-devtools daemon --profile work -> one Chrome profile
+Coding agent C /
 ```
 
 The daemon owns:
@@ -58,7 +58,7 @@ A session records:
 - last-used timestamp;
 - `owned` flag (whether a client connection currently holds it).
 
-Sessions live in-memory on the daemon. A reaper thread wakes up every 60 seconds and drops sessions whose `last_used_at` is more than 2 hours old (24 hours if the session owns no tab) and that are not currently owned. The registry remembers the last 256 removed sessions with their reason, so an `unknown session` error names the cause. When an expired or closed session owns a daemon-created page, the daemon closes that page while preserving Chrome's last tab rule. Sessions are also dropped when the daemon stops (`daemon stop` or process exit).
+Sessions live in-memory on the daemon. A reaper thread wakes up every 60 seconds and drops sessions whose `last_used_at` is more than 2 hours old (24 hours if the session owns no tab) and that are not currently owned. The registry remembers the last 256 removed sessions with their reason, so an `unknown session` error names the cause. When an expired or closed session owns a daemon-created page, the daemon closes that page while preserving Chrome's last tab rule. Sessions are also dropped when the daemon stops (`daemon stop-daemon` or process exit).
 
 ## Daemon control protocol
 
@@ -66,17 +66,19 @@ Each client connection sends a line beginning with `__chrome_devtools_daemon__:`
 
 | Command                              | Response (per session)                                  |
 |--------------------------------------|---------------------------------------------------------|
-| `status`                             | `daemon=ready`                                          |
-| `stop`                               | `daemon=stopping`, then daemon exits                    |
-| `session_create`                     | `session=<id> created=<ts> last_used=<ts> owned=false`  |
+| `status`                             | `daemon=ready version=<ver> sessions=<n> ...`           |
+| `stop [force]`                       | `daemon=stopping` or `error=<message>`                  |
+| `ensure_chrome`                      | `chrome=ready port=<port>` or `error=<message>`         |
+| `session_create`                     | `session=<id> created=<ts> last_used=<ts> owned=false ...` or `error=<message>` |
 | `session_list`                       | one line per session in the same format                 |
+| `session_page session=<id>`          | `session=<id> page=<id>`                                |
 | `session_close session=<id>`         | `closed=<id>` or `error=<message>`                      |
 | `session_attach session=<id> page=<id>` | `session=<id> page=<id>` or `error=<message>`        |
-| `bind session=<id>`                  | `bound=<id>` or `error=<message>`                       |
+| `bind session=<id> [pid=<pid>]`      | `bound=<id>` or `error=<message>`                       |
 
 After a successful `bind`, the daemon stays in JSON-RPC forwarding mode on that connection: each JSON-RPC line is forwarded to the long-lived `chrome-devtools-mcp` child, and matching responses are streamed back.
 
-Control commands use independent daemon client connections and only take the session registry mutex. They respond while clients are bound. MCP forwarding goes through one multiplexed connection that owns the MCP stdin/stdout pair and sends the requests of all sessions concurrently (see `docs/tab-parallel-sessions.md` "Execution model"). The router rewrites each client JSON-RPC id to a daemon-local numeric id, restores the original id in the response, injects the session page id for page-scoped tools, and rewrites snapshot uids to session uid tokens. The daemon records slow control and forward latency diagnostics and exposes recent maxima in `daemon status`. A per-request MCP timeout returns an error to the client, then the router probes MCP with a short request. Probe success keeps sessions alive. Probe failure, MCP process exit, or Chrome DevTools endpoint failure respawns MCP, clears in-memory sessions, closes daemon-created pages that remain visible through the new MCP runtime, and records the event in daemon health. The respawn relaunches Chrome when it is gone, on the default display (an on-demand sellaite desktop on Linux with sellaite), so a Chrome the user closed comes back on the next request. `session_create` runs this self-heal through the router before it mints the session when the recorded Chrome port does not answer, so the new session is not dropped by the respawn on its first request. The `ensure_chrome` control command runs the same self-heal and answers with the Chrome port; `profile new-tab` uses it. See `docs/display-modes.md`.
+Control commands use independent daemon client connections and only take the session registry mutex. They respond while clients are bound. MCP forwarding goes through one multiplexed connection that owns the MCP stdin/stdout pair and sends the requests of all sessions concurrently (see `docs/tab-parallel-sessions.md` "Execution model"). The router rewrites each client JSON-RPC id to a daemon-local numeric id, restores the original id in the response, injects the session page id for page-scoped tools, and rewrites snapshot uids to session uid tokens. The daemon records slow control and forward latency diagnostics and exposes recent maxima in `daemon get-daemon-status`. A per-request MCP timeout returns an error to the client, then the router probes MCP with a short request. Probe success keeps sessions alive. Probe failure, MCP process exit, or Chrome DevTools endpoint failure respawns MCP, clears in-memory sessions, closes daemon-created pages that remain visible through the new MCP runtime, and records the event in daemon health. The respawn relaunches Chrome when it is gone, on the default display (an on-demand sellaite desktop on Linux with sellaite), so a Chrome the user closed comes back on the next request. `session_create` runs this self-heal through the router before it mints the session when the recorded Chrome port does not answer, so the new session is not dropped by the respawn on its first request. The `ensure_chrome` control command runs the same self-heal and answers with the Chrome port; `profile new-tab` uses it. See `docs/display-modes.md`.
 
 ## JavaScript dialogs
 
@@ -101,4 +103,4 @@ The watcher is dropped when the session moves to another tab, when the page is c
 
 ## Operational rule for agents
 
-For any action sequence that uses snapshot `uid` values, keep all related MCP calls in the same session. The daemon assigns the session to a page, injects that page id for page-scoped tools, and returns session uid tokens. Use one `chrome-devtools mcp call` invocation, or chain the calls inside one `mcp batch` script.
+For any action sequence that uses snapshot `uid` values, keep all related MCP calls in the same session. The daemon assigns the session to a page, injects that page id for page-scoped tools, and returns session uid tokens. Use one `chrome-devtools mcp forward-requests` invocation, or chain the calls inside one `mcp run-batch` invocation.

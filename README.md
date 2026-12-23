@@ -4,17 +4,84 @@
 
 <p align="center"><a href="https://github.com/conao3/rust-chrome-devtools/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-chrome-devtools/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://github.com/conao3/rust-chrome-devtools/releases"><img src="https://img.shields.io/github/v/tag/conao3/rust-chrome-devtools" alt="Latest tag"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-chrome-devtools" alt="License"></a> <a href="https://github.com/conao3/rust-chrome-devtools/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-chrome-devtools?style=flat" alt="GitHub stars"></a></p>
 
-<p align="center"><a href="#agent-skill-installation">Agent Skill Installation</a> | <a href="#configuration">Configuration</a> | <a href="#disabled-tools">Disabled tools</a> | <a href="#commands">Commands</a> | <a href="#development">Development</a> | <a href="#release">Release</a></p>
+<p align="center"><a href="#quick-start">Quick Start</a> | <a href="#installation">Installation</a> | <a href="#configuration">Configuration</a> | <a href="#disabled-tools">Disabled tools</a> | <a href="#commands">Commands</a> | <a href="#development">Development</a> | <a href="#release">Release</a></p>
 
 <h1>chrome-devtools</h1>
 
-`chrome-devtools` is a profile-aware command-line wrapper for running Chrome DevTools MCP operations with isolated Chrome user data directories.
+## Problem
 
-Use it instead of raw `chrome-devtools-mcp` when multiple agents need to share one Chrome profile: the daemon separates sessions by page, keeps snapshot uids scoped to each session, and respawns Chrome/MCP when the browser endpoint or MCP process fails.
+Driving one logged-in Chrome profile from multiple coding agents with raw `chrome-devtools-mcp` fails in three ways:
 
-The tool is designed to be called as a regular CLI from agent skills. It is not registered in Hermes as an MCP server.
+1. **Snapshot `uid` state vanishes across CLI calls.** Each process starts its own `chrome-devtools-mcp`, so a `take_snapshot` in one command cannot feed `click` or `fill` in the next (`No snapshot found for page 1`).
+2. **Concurrent agents steal each other's active tab.** Raw MCP routes actions through a single global selected page, so parallel agents overwrite navigation, focus, and modal dialogs.
+3. **One slow snapshot or modal dialog stalls everything.** Heavy accessibility-tree dumps and unhandled `confirm()` prompts block the shared MCP queue without self-healing.
 
-## Agent Skill Installation
+`chrome-devtools` runs one long-lived broker daemon per Chrome profile. Each agent mints its own session pinned to an isolated background tab, gets session-scoped `u:<session>:<epoch>:<uid>` tokens that survive across CLI calls, and executes fast CDP-native tools without waiting in MCP's global queue. The tool is invoked directly as a regular CLI from coding agents rather than registered as a standalone MCP server.
+
+## Quick Start
+
+Mint a session, run a multi-step browser batch on an isolated tab, and close the session:
+
+```sh
+SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)
+chrome-devtools mcp run-batch --profile default --session-id "$SESSION" --steps \
+  'Type=tool,Name=goto,Args={"url":"https://example.com"}' \
+  'Type=tool,Name=evaluate_script,Label=title,Args={"function":"() => document.title"}'
+chrome-devtools session close-session --profile default --session-id "$SESSION"
+```
+
+### Before and After
+
+**Before (raw `chrome-devtools-mcp` across separate CLI invocations or parallel agents):**
+
+```text
+# Invocation 1 takes a snapshot (uid=1_8), then Invocation 2 tries to click it:
+Error: No snapshot found for page 1
+
+# Agent B navigates while Agent A is filling a form on the same profile:
+Agent A clicks on Agent B's newly selected tab instead of its own page.
+```
+
+**After (`chrome-devtools` per-profile daemon):**
+
+```json
+{
+  "Steps": [
+    {
+      "Type": "tool",
+      "Name": "goto",
+      "Label": null,
+      "Result": { "content": [{ "type": "text", "text": "navigated to https://example.com/" }] },
+      "Error": null
+    },
+    {
+      "Type": "tool",
+      "Name": "evaluate_script",
+      "Label": "title",
+      "Result": { "content": [{ "type": "text", "text": "Script ran on page and returned:\n```json\n\"Example Domain\"\n```" }] },
+      "Error": null
+    }
+  ]
+}
+```
+
+## Installation
+
+### CLI Installation
+
+Install from crates.io with Cargo:
+
+```sh
+cargo install chrome-devtools
+```
+
+Or install from the Nix flake (includes the patched `chrome-devtools-mcp` package with zero-queue `page_id_for_target` tab opening):
+
+```sh
+nix profile install github:conao3/rust-chrome-devtools
+```
+
+### Agent Skill Installation
 
 This repository is also a single-skill repository. Install the skill with the Vercel Labs `skills` CLI:
 
@@ -54,7 +121,7 @@ npx skills add ./rust-chrome-devtools
 - Prefer `user_data_dir` values under `~/.config/chrome-devtools/profiles/<profile-name>` so Chrome profile data stays with the tool config.
 - The CLI may execute `chrome-devtools-mcp` internally for a selected profile.
 - MCP JSON-RPC input and output are routed through one long-lived per-profile daemon by default.
-- Hermes-side Chrome DevTools MCP registration is not required for this workflow.
+- Client-side Chrome DevTools MCP server registration is not required for this workflow.
 - Daemon-routed snapshot `uid` values are session uid tokens. Keep `take_snapshot -> click/fill` on the same daemon session.
 - The daemon owns one `chrome-devtools-mcp` process per profile, so multiple CLI invocations do not create competing MCP processes for the same Chrome profile. If Chrome's DevTools endpoint or MCP probe fails, the daemon respawns MCP and drops in-memory sessions so clients can mint fresh ones.
 - The daemon accepts control commands independently of MCP forwarding, so `session create-session`, `session list-sessions`, `session close-session`, `daemon get-daemon-status`, and `daemon stop-daemon` respond while clients are bound.
@@ -70,8 +137,8 @@ npx skills add ./rust-chrome-devtools
 name = "default"
 
 [[profiles]]
-name = "conao3"
-user_data_dir = "~/.config/chrome-devtools/profiles/conao3"
+name = "work"
+user_data_dir = "~/.config/chrome-devtools/profiles/work"
 wayland_display = "/run/user/1000/sellaite-chrome/wayland-0"
 disabled_tools = "take_screenshot, lighthouse_audit, take_heapsnapshot, screencast_*, wait_for, resize_page"
 ```
@@ -87,17 +154,30 @@ The deprecated `port` key is ignored with a warning; any other key is rejected w
 
 Environment overrides:
 
+- `CHROME`: Chrome executable path or binary name used when launching a browser directly. Default: macOS Chrome/Chromium app bundle when present, else `google-chrome-stable`.
+- `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`: extra whitespace-separated flags appended to the Chrome command line at launch.
 - `CHROME_DEVTOOLS_DISPLAY`: display mode used when a command has to launch Chrome for a profile without `wayland_display`: `auto` (default), `sellaite` or `host`. A profile with `wayland_display` keeps its socket; only `profile start-profile --display host` moves it to the host display. See Display.
 - `CHROME_DEVTOOLS_SELLAITE_COMMAND`: the `sellaite` binary (a path or a name looked up in `PATH`). An empty value turns on-demand sellaite off. Default: `sellaite` from `PATH` on Linux.
-- `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB`: Node heap limit for the daemon-owned `chrome-devtools-mcp` process. Default: `2048`.
-- `CHROME_DEVTOOLS_CONTROL_WARN_LATENCY_MS`: control command warn threshold. Default: `1000`.
-- `CHROME_DEVTOOLS_FORWARD_WARN_LATENCY_MS`: MCP forward warn threshold. Default: `30000`.
-- `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`: `daemon get-daemon-status` latency window. Default: `600`.
-- `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`: extra whitespace-separated flags appended to the Chrome command line at launch.
-- `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`: request timeout for heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`). Default: `300`.
+- `CHROME_DEVTOOLS_MCP_COMMAND`: executable path or command for `chrome-devtools-mcp` (set automatically by the Nix wrapper; overrides `npx`).
+- `CHROME_DEVTOOLS_MCP_VERSION`: `chrome-devtools-mcp` npm version passed to `npx` when `CHROME_DEVTOOLS_MCP_COMMAND` is unset (`[A-Za-z0-9._-]`). Default: `1.17.0`.
+- `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB`: positive integer Node heap limit in MiB for the `chrome-devtools-mcp` process. Default: `2048`.
+- `CHROME_DEVTOOLS_MCP_REQUEST_TIMEOUT_SECS`: per-request timeout in seconds for standard MCP tools once admitted by the queue gate. Default: `120`.
+- `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`: per-request timeout in seconds for heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`). Default: `300`.
+- `CHROME_DEVTOOLS_MCP_PROBE_TIMEOUT_SECS`: timeout in seconds for `tools/list` schema and post-timeout liveness probes. Default: `10`.
+- `CHROME_DEVTOOLS_MCP_GATE_TIMEOUT_SECS`: maximum wait in seconds to acquire a slot in the daemon's local MCP queue gate before respawning a stalled runtime. Default: `max(heavy_timeout, request_timeout) + probe_timeout`.
+- `CHROME_DEVTOOLS_MCP_ABANDONED_TIMEOUT_SECS`: maximum time in seconds a timed-out MCP call may continue holding its queue slot before the daemon marks the runtime stalled and respawns it. Default: `2 * max(heavy_timeout, request_timeout)`.
+- `CHROME_DEVTOOLS_CONTROL_TIMEOUT_SECS`: CLI read timeout in seconds for daemon control commands. Default: `10`.
+- `CHROME_DEVTOOLS_BIND_TIMEOUT_SECS`: CLI timeout in seconds while waiting for `bind` acknowledgement from the daemon. Default: `120`.
+- `CHROME_DEVTOOLS_LOCK_TIMEOUT_SECS`: timeout in seconds when acquiring a per-profile file lock. Default: `30`.
+- `CHROME_DEVTOOLS_SESSION_IDLE_TTL_SECS`: idle expiry in seconds for sessions that own a tab (sessions without a tab are kept for at least 24 hours). Default: `7200`.
+- `CHROME_DEVTOOLS_SESSION_REAPER_INTERVAL_MS`: background expired-session sweep interval in milliseconds. Default: `60000`.
+- `CHROME_DEVTOOLS_CONTROL_WARN_LATENCY_MS`: control command slow-log threshold in milliseconds. Default: `1000`.
+- `CHROME_DEVTOOLS_FORWARD_WARN_LATENCY_MS`: MCP forward slow-log threshold in milliseconds. Default: `30000`.
+- `CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS`: `daemon get-daemon-status` rolling latency window in seconds. Default: `600`.
 - `CHROME_DEVTOOLS_DISABLED_TOOLS`: replaces the profile's `disabled_tools` in the daemon, in the same syntax. Set but empty, it disables nothing. The daemon reads it from its own environment, so it applies only to a daemon started with it (`daemon start-daemon`, or the first command that starts the daemon); setting it on a client of a running daemon has no effect.
+- `CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK`: set to `1` or `true` in the daemon environment to enable the CDP `DOM.setFileInputFiles` fallback when `upload_file` fails in MCP. Default: off.
 
-Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size — pages with 100k+ nodes can take minutes. Timing out early does not help: a running tool call keeps its place in MCP's queues until it finishes, even when cancelled, so the daemon lets it finish (see Concurrency). That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
+Heavy-tool note: Chrome's `Accessibility.getFullAXTree` (used by `take_snapshot`) scales super-linearly with DOM size: pages with 100k+ nodes can take minutes. Timing out early does not help: a running tool call keeps its place in MCP's queues until it finishes, even when cancelled, so the daemon lets it finish (see Concurrency). That is why heavy tools get a longer deadline. On very large pages prefer `evaluate_script` for targeted inspection over full snapshots.
 
 ## Concurrency
 
@@ -113,7 +193,7 @@ A session's tab is opened when the session makes its first call. The daemon open
 
 Sessions still wait for each other on whole-browser calls. A page call that runs for minutes stalls the profile as soon as any whole-browser call queues behind it, and a new session's first page tool then waits too. The default `disabled_tools` and the daemon-native tools keep such calls rare: `evaluate_script` (without uid `args`) and `navigate_page` run in the daemon over CDP and never enter MCP's queues.
 
-Chrome is always launched with `--disable-features=PasswordLeakDetection`: the native "Change your password" dialog is invisible to MCP snapshots and blocks page input, which makes automated actions appear to hang. Chrome flags only apply when the daemon starts a new Chrome process — an already-running Chrome for the profile is reused as-is, so after upgrading run `chrome-devtools daemon stop-daemon --profile <name>` followed by `chrome-devtools profile stop-profile --profile <name>` (kills Chrome) once.
+Chrome is always launched with `--disable-features=PasswordLeakDetection`: the native "Change your password" dialog is invisible to MCP snapshots and blocks page input, which makes automated actions appear to hang. Chrome flags only apply when the daemon starts a new Chrome process; an already-running Chrome for the profile is reused as-is, so after upgrading run `chrome-devtools daemon stop-daemon --profile <name>` followed by `chrome-devtools profile stop-profile --profile <name>` (kills Chrome) once.
 
 ## Display
 
@@ -126,7 +206,7 @@ Chrome of a profile runs on one of these displays, chosen when Chrome is launche
 To use a profile on your own screen, run:
 
 ```sh
-chrome-devtools profile start-profile --profile conao3 --display host
+chrome-devtools profile start-profile --profile work --display host
 ```
 
 While that window is open, every command (`session create-session`, `mcp run-batch`, `profile new-tab`, ...) reuses it. After you close it, the next command launches Chrome in an on-demand sellaite desktop again. A running daemon does this as well: `session create-session` and `profile new-tab` restart a Chrome that is gone before they answer.
@@ -169,7 +249,7 @@ Besides forwarding the chrome-devtools-mcp tool set, the daemon implements tools
 - `navigate_page {type?, url?, ignoreCache?, timeout?, initScript?}`: chrome-devtools-mcp's tool under the same name and arguments, run over CDP on the session's own connection. `type` is `url` (the default when `url` is given), `back`, `forward` or `reload`; the call waits until the new document is `complete` (default timeout 30000ms, max 120000) and answers `Successfully navigated to ...` like chrome-devtools-mcp, without its page list. Back and forward also cover same-document entries (`pushState`, fragments) and pages restored from the back/forward cache. `handleBeforeUnload: "dismiss"` is refused, because the daemon accepts `beforeunload` dialogs.
 - `goto {url, waitSelector?, waitExpression?, timeout?, interval?}`: navigate the session page without foregrounding Chrome and wait in the same call. With no explicit wait condition it waits for `document.readyState === 'complete'`. A wait that times out reports the current URL, title, `readyState` and the condition's value.
 - `screenshot_quiet {filePath, format?, quality?, fullPage?, selector?}`: capture the session page directly with `Page.captureScreenshot`, outside MCP's queues, leaving the user's active tab alone. By default it captures the visible viewport; `fullPage: true` captures the whole scrollable page and `selector` the border box of the first element that matches a CSS selector of the top document (no `>>>`). `fullPage` and `selector` are mutually exclusive. An attempt that gets no answer is retried on a new connection with a longer wait (5, 20, then 60 seconds), so WebGL pages and pages with a busy main thread can be captured too. `filePath` must be absolute and under `$HOME` or the OS temp directory.
-- `wait_for_js {expression | selector, timeout?, interval?}`: poll a JS expression (or CSS selector) until truthy — replaces fixed sleeps for SPA waits.
+- `wait_for_js {expression | selector, timeout?, interval?}`: poll a JS expression (or CSS selector) until truthy; replaces fixed sleeps for SPA waits.
 - `click_selector {selector}`: scroll the first match into view and click its center. Inside iframes the click point is translated to the top frame's viewport.
 - `click_text {text, exact?, index?}`: click a visible clickable element (link, button, input, ...) chosen by its visible text or aria-label, resolved in the page at call time, so no snapshot uid is needed. Top frame only; for elements inside iframes use `click_selector`. When several elements match, the error lists them with the numbers `list_clickables` shows; pass `index` to pick one.
 - `list_clickables {filter?}`: list the visible clickable elements of the top frame as compact numbered lines, without a full snapshot. The numbers are the `index` values `click_text` accepts.
@@ -178,6 +258,11 @@ Besides forwarding the chrome-devtools-mcp tool set, the daemon implements tools
 - `set_file_input {selector, filePaths}`: attach files to the `input[type=file]` matched by a selector through `DOM.setFileInputFiles`. No snapshot and no file chooser, so it picks the exact input on pages that have several and never crosses into another session's page. The element is resolved through `Runtime.evaluate`, so it works on pages with a large DOM (Gmail, for one). Paths must be absolute and under `$HOME` or the OS temp directory.
 - `print_pdf_quiet {filePath, landscape?, printBackground?, scale?}`: save the session page as a PDF with `Page.printToPDF`, without foregrounding the tab. Use it to keep invoices, receipts and emails as they were rendered. Same path rules as `screenshot_quiet`.
 - `close_page_quiet {}`: close the session's own tab through the DevTools HTTP endpoint. `close_page` is a whole-browser call, so it waits for every running page call, including a call stuck on the tab (a JavaScript dialog, a tool that never returns). Closing the tab ends that call, and the session picks up a fresh tab on its next call.
+- `type_into {selector, text, clear?}`: focus the matched element and insert text with `Input.insertText`. Use it when a native value setter plus an `input` event does not reach framework state (some React-based forms).
+
+`click_selector`, `set_file_input` and `type_into` reach into iframes with `>>>` in the selector (`iframe#form >>> input[name=email]`, nested as `iframe#a >>> iframe#b >>> input`), for same-origin and cross-origin (out-of-process) iframes alike. A missing element is reported with the frame, its URL and the iframes it contains; `could not focus selector` also says whether the element is hidden, disabled or read-only.
+
+Each session is pinned to the CDP target id of its tab, which stays the same for the life of that tab. Navigation, redirects and SPA route changes alter the URL but not the target, tabs that share a URL are told apart (`new_page` and `select_page` pin the target id), and daemon-native tools never fall back to another tab: if the session's tab is gone they fail with `session page target <id> is gone` instead of acting on somebody else's page. This matters when several agents share one Chrome profile.
 
 ## JavaScript dialogs
 
@@ -186,11 +271,6 @@ A session's tab is watched for JavaScript dialogs from the moment the daemon ass
 This runs on a CDP connection the daemon keeps open for the tab, because Chrome tracks a pending dialog per client: a connection that was not listening when the dialog opened gets `No dialog is showing` and cannot close it. Without the watcher, a call stuck on an open dialog holds its page queue, and the next whole-browser call, with every call after it, waits behind it.
 
 If the watcher cannot attach, the daemon logs `dialog_watch_failed` and carries on; recover a stuck tab with `close_page_quiet`.
-- `type_into {selector, text, clear?}`: focus the matched element and insert text with `Input.insertText`. Use it when a native value setter plus an `input` event does not reach framework state (some React-based forms).
-
-`click_selector`, `set_file_input` and `type_into` reach into iframes with `>>>` in the selector (`iframe#form >>> input[name=email]`, nested as `iframe#a >>> iframe#b >>> input`), for same-origin and cross-origin (out-of-process) iframes alike. A missing element is reported with the frame, its URL and the iframes it contains; `could not focus selector` also says whether the element is hidden, disabled or read-only.
-
-Each session is pinned to the CDP target id of its tab, which stays the same for the life of that tab. Navigation, redirects and SPA route changes alter the URL but not the target, tabs that share a URL are told apart (`new_page` and `select_page` pin the target id), and daemon-native tools never fall back to another tab: if the session's tab is gone they fail with `session page target <id> is gone` instead of acting on somebody else's page. This matters when several agents share one Chrome profile.
 
 ## Focus
 
@@ -284,9 +364,8 @@ See [`docs/session-daemon-design.md`](docs/session-daemon-design.md) for the per
 This repository intentionally provides Rust through the Nix flake development shell. Do not assume `cargo` is installed globally.
 
 ```sh
-nix develop -c cargo check
-nix develop -c cargo fmt
-nix develop -c cargo clippy
+nix develop -c make check
+nix develop -c make fmt
 ```
 
 ## Release
