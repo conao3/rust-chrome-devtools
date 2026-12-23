@@ -2485,8 +2485,8 @@ fn daemon_bind_order_cleans_up_on_failure_and_mcp_command_returns_err_without_po
 fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields() {
     use crate::config::Profile;
     use crate::daemon::{
-        bind_daemon_listener_and_record_pid, daemon_health_path, parse_daemon_health,
-        read_daemon_health, record_daemon_exit, serve_daemon_listener,
+        bind_daemon_listener_and_record_pid, parse_daemon_health, read_daemon_health_from,
+        record_daemon_exit_to, serve_daemon_listener,
     };
     use crate::mcp::McpConnection;
     use crate::router::{
@@ -2586,9 +2586,10 @@ fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields
     let err = daemon_result.as_ref().unwrap_err();
     assert!(err.contains("session registry poisoned"), "{err}");
 
-    record_daemon_exit(&profile, &daemon_result);
+    let health_file = dir.join("daemon.health");
+    record_daemon_exit_to(&health_file, &daemon_result);
     let (recorded_last, recorded_abnormal, recorded_respawns) =
-        read_daemon_health(&profile).unwrap();
+        read_daemon_health_from(&health_file).unwrap();
     assert_eq!(recorded_abnormal, 1);
     assert_eq!(recorded_respawns, 0);
     assert!(recorded_last.contains("exit=error"), "{recorded_last}");
@@ -2597,9 +2598,6 @@ fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields
         "{recorded_last}"
     );
 
-    if let Ok(health_file) = daemon_health_path(&profile) {
-        let _ = std::fs::remove_file(health_file);
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

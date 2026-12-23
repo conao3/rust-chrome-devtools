@@ -70,19 +70,25 @@ pub(crate) fn daemon_health_path(profile: &Profile) -> Result<PathBuf, String> {
     Ok(daemon_dir()?.join(format!("{}.health", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<(), String>) {
-    let Ok(path) = daemon_health_path(profile) else {
-        return;
-    };
+pub(crate) fn record_daemon_exit_to(path: &Path, result: &Result<(), String>) {
     let now = unix_secs(SystemTime::now());
     let line = match result {
         Ok(()) => format!("ts={now} exit=ok reason=stop\n"),
         Err(reason) => format!("ts={now} exit=error reason={}\n", reason.replace('\n', " ")),
     };
-    let _ = ensure_daemon_dir();
-    if let Ok(mut file) = open_private_append(&path) {
+    if let Some(parent) = path.parent() {
+        let _ = ensure_private_dir(parent);
+    }
+    if let Ok(mut file) = open_private_append(path) {
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<(), String>) {
+    let Ok(path) = daemon_health_path(profile) else {
+        return;
+    };
+    record_daemon_exit_to(&path, result);
 }
 
 pub(crate) fn record_daemon_respawn(profile: &Profile, reason: &str) {
@@ -123,10 +129,14 @@ pub(crate) fn parse_daemon_health(content: &str) -> Option<(String, usize, usize
     Some((last, abnormal, respawns))
 }
 
-pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, usize)> {
-    let path = daemon_health_path(profile).ok()?;
+pub(crate) fn read_daemon_health_from(path: &Path) -> Option<(String, usize, usize)> {
     let content = fs::read_to_string(path).ok()?;
     parse_daemon_health(&content)
+}
+
+pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, usize)> {
+    let path = daemon_health_path(profile).ok()?;
+    read_daemon_health_from(&path)
 }
 
 pub(crate) fn read_runtime_port(profile: &Profile) -> Option<u16> {
