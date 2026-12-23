@@ -341,3 +341,119 @@ fn forwarding_drains_output_after_input_eof_and_exits_when_daemon_closes_first()
         assert_eq!(String::from_utf8(output.stdout).unwrap(), response);
     }
 }
+
+#[test]
+fn production_profile_lock_round_trips_through_doctor_and_reclaims_after_sigkill() {
+    let env = Sandbox::new();
+    env.config(CONFIG);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    write(
+        &env.daemon_file("default.port"),
+        &listener.local_addr().unwrap().port().to_string(),
+    );
+
+    let mut holder = env.cli().args(DIRECT).spawn().unwrap();
+    let holder_pid = holder.id();
+    let start = Instant::now();
+    let held_stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock && start.elapsed() < TEST_TIMEOUT =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("holder did not probe DevTools after acquiring lock: {error}"),
+        }
+    };
+
+    let lock_path = env.lock_file();
+    let real_lock_content = fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        !real_lock_content.contains("\\n"),
+        "production lock contained literal backslash-n: {real_lock_content:?}"
+    );
+    assert!(
+        real_lock_content.contains(&format!("pid={holder_pid}\n")),
+        "unexpected lock content: {real_lock_content:?}"
+    );
+
+    let live_doctor = env.doctor();
+    assert_eq!(
+        live_doctor["Profiles"][0]["ProfileLock"]["State"],
+        "pid-present"
+    );
+    assert_eq!(live_doctor["Profiles"][0]["ProfileLock"]["Pid"], holder_pid);
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    drop(held_stream);
+    assert!(
+        lock_path.exists(),
+        "SIGKILL must leave the lock file behind"
+    );
+
+    let stale_doctor = env.doctor();
+    assert_eq!(stale_doctor["Profiles"][0]["ProfileLock"]["State"], "stale");
+    assert_eq!(
+        stale_doctor["Profiles"][0]["ProfileLock"]["Pid"],
+        holder_pid
+    );
+
+    // Verify PID reuse protection: a live PID with a mismatched start_token is reported stale.
+    write(
+        &lock_path,
+        &format!(
+            "pid={}\nstart_token=reused-token-mismatch\nprofile=default\n",
+            std::process::id()
+        ),
+    );
+    let reused_doctor = env.doctor();
+    assert_eq!(
+        reused_doctor["Profiles"][0]["ProfileLock"]["State"],
+        "stale"
+    );
+
+    // Restore the real SIGKILLed lock content and verify immediate reclamation.
+    write(&lock_path, &real_lock_content);
+    let server = thread::spawn(move || {
+        let start = Instant::now();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && start.elapsed() < TEST_TIMEOUT =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("no readiness request during reclaim: {error}"),
+            }
+        };
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut first_line = String::new();
+        BufReader::new(&stream).read_line(&mut first_line).unwrap();
+        assert!(first_line.starts_with("GET /json/version "));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+    });
+
+    let reclaim_started = Instant::now();
+    let output = env
+        .cli()
+        .env("CHROME_DEVTOOLS_LOCK_TIMEOUT_SECS", "5")
+        .args(DIRECT)
+        .output()
+        .unwrap();
+    let elapsed = reclaim_started.elapsed();
+    server.join().unwrap();
+    assert_success(&output);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stale lock reclamation took too long: {elapsed:?}"
+    );
+    assert!(!lock_path.exists());
+}

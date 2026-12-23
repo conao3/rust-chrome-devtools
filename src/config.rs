@@ -59,8 +59,42 @@ pub(crate) fn create_default_config(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     fs::create_dir_all(expand_home(DEFAULT_PROFILE_USER_DATA_DIR)?)
         .map_err(|error| format!("failed to create default profile user data dir: {error}"))?;
-    fs::write(path, default_config_content())
-        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    write_default_config_atomically(path, &default_config_content())
+}
+
+pub(crate) fn write_default_config_atomically(path: &Path, content: &str) -> Result<(), String> {
+    static TEMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return Err(format!("config path has no parent: {}", path.display()));
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let nonce = TEMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        match fs::hard_link(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => {
+                if !path.exists() {
+                    fs::rename(&temp_path, path)?;
+                }
+                Ok(())
+            }
+        }
+    })();
+    let _ = fs::remove_file(&temp_path);
+    write_result.map_err(|error| format!("failed to write {}: {error}", path.display()))
 }
 
 pub(crate) fn default_config_content() -> String {
@@ -228,18 +262,23 @@ pub(crate) fn parse_toml_string(value: &str, line_number: usize) -> Result<Strin
     Ok(parsed)
 }
 
-pub(crate) fn config_path() -> Result<PathBuf, String> {
-    let Some(home) = env::var_os("HOME") else {
+pub(crate) fn home_dir_from(raw: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    let Some(home) = raw.filter(|value| !value.is_empty()) else {
         return Err("HOME is not set".to_string());
     };
-    Ok(PathBuf::from(home).join(CONFIG_RELATIVE_PATH))
+    Ok(PathBuf::from(home))
+}
+
+pub(crate) fn home_dir() -> Result<PathBuf, String> {
+    home_dir_from(env::var_os("HOME").as_deref())
+}
+
+pub(crate) fn config_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join(CONFIG_RELATIVE_PATH))
 }
 
 pub(crate) fn cache_dir() -> Result<PathBuf, String> {
-    let Some(home) = env::var_os("HOME") else {
-        return Err("HOME is not set".to_string());
-    };
-    Ok(PathBuf::from(home).join(CACHE_RELATIVE_PATH))
+    Ok(home_dir()?.join(CACHE_RELATIVE_PATH))
 }
 
 pub(crate) fn find_profile(config: &Config, name: &str) -> Result<Profile, String> {
@@ -261,19 +300,21 @@ pub(crate) fn find_profile(config: &Config, name: &str) -> Result<Profile, Strin
         })
 }
 
-pub(crate) fn expand_home(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn expand_home_with(
+    path: &str,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
     if path == "~" {
-        return env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| "HOME is not set".to_string());
+        return home_dir_from(home);
     }
 
     if let Some(rest) = path.strip_prefix("~/") {
-        let Some(home) = env::var_os("HOME") else {
-            return Err("HOME is not set".to_string());
-        };
-        return Ok(PathBuf::from(home).join(rest));
+        return Ok(home_dir_from(home)?.join(rest));
     }
 
     Ok(PathBuf::from(path))
+}
+
+pub(crate) fn expand_home(path: &str) -> Result<PathBuf, String> {
+    expand_home_with(path, env::var_os("HOME").as_deref())
 }

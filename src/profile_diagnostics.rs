@@ -1,6 +1,6 @@
 use crate::config::Profile;
 use crate::daemon::{daemon_pid_path, daemon_port_path, daemon_socket_path, parse_runtime_port};
-use crate::lock::{parse_lock_pid, parse_pid, process_exists, profile_lock_path};
+use crate::lock::{lock_owner_alive, parse_lock_pid, parse_pid, process_exists, profile_lock_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -11,13 +11,23 @@ pub(crate) fn inspect(profile: &Profile) -> crate::error::Result<Value> {
     Ok(json!({
         "Profile": profile.name,
         "DaemonPid": inspect_record(daemon_pid_path(profile)?, |raw| pid_record(parse_pid(raw))),
-        "ProfileLock": inspect_record(profile_lock_path(profile)?, |raw| pid_record(parse_lock_pid(raw))),
+        "ProfileLock": inspect_record(profile_lock_path(profile)?, lock_record),
         "DevToolsPort": inspect_record(daemon_port_path(profile)?, |raw| match parse_runtime_port(raw) {
             Some(port) => json!({ "State": "recorded", "Port": port }),
             None => json!({ "State": "invalid" }),
         }),
         "DaemonSocket": inspect_socket(daemon_socket_path(profile)?),
     }))
+}
+
+fn lock_record(raw: &str) -> Value {
+    match parse_lock_pid(raw) {
+        Some(pid) => json!({
+            "State": if lock_owner_alive(raw, pid) { "pid-present" } else { "stale" },
+            "Pid": pid,
+        }),
+        None => json!({ "State": "invalid" }),
+    }
 }
 
 fn pid_record(pid: Option<u32>) -> Value {

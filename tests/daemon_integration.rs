@@ -446,9 +446,16 @@ impl Drop for TestEnv {
                 .stderr(Stdio::null())
                 .status();
         }
+        let mut escaped_home = String::new();
+        for character in self.home.display().to_string().chars() {
+            if "\\.^$|?*+()[]{}".contains(character) {
+                escaped_home.push('\\');
+            }
+            escaped_home.push(character);
+        }
         let _ = Command::new("pkill")
             .args(["-f", "--"])
-            .arg(format!("{}/", self.home.display()))
+            .arg(format!("{escaped_home}/"))
             .status();
         let _ = fs::remove_dir_all(&self.home);
     }

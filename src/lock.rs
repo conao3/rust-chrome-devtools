@@ -23,14 +23,25 @@ impl Drop for ProfileLock {
 }
 
 pub(crate) fn profile_lock_path(profile: &Profile) -> Result<PathBuf, String> {
-    Ok(cache_dir()?
+    Ok(profile_lock_path_in(&cache_dir()?, profile))
+}
+
+pub(crate) fn profile_lock_path_in(cache_root: &Path, profile: &Profile) -> PathBuf {
+    cache_root
         .join("locks")
-        .join(format!("{}.lock", safe_lock_name(&profile.name))))
+        .join(format!("{}.lock", safe_lock_name(&profile.name)))
 }
 
 pub(crate) fn acquire_profile_lock(profile: &Profile) -> Result<ProfileLock, String> {
-    let path = profile_lock_path(profile)?;
-    let lock_dir = cache_dir()?.join("locks");
+    acquire_profile_lock_in(&cache_dir()?, profile)
+}
+
+pub(crate) fn acquire_profile_lock_in(
+    cache_root: &Path,
+    profile: &Profile,
+) -> Result<ProfileLock, String> {
+    let path = profile_lock_path_in(cache_root, profile);
+    let lock_dir = cache_root.join("locks");
     fs::create_dir_all(&lock_dir)
         .map_err(|error| format!("failed to create {}: {error}", lock_dir.display()))?;
 
@@ -71,13 +82,15 @@ pub(crate) fn acquire_profile_lock(profile: &Profile) -> Result<ProfileLock, Str
                     path,
                     _guard: guard,
                 };
-                writeln!(
-                    file,
-                    "pid={}\\nprofile={}",
-                    std::process::id(),
-                    profile.name
-                )
-                .map_err(|error| format!("failed to write {}: {error}", lock.path.display()))?;
+                let pid = std::process::id();
+                let record = match process_start_token(pid) {
+                    Some(token) => {
+                        format!("pid={pid}\nstart_token={token}\nprofile={}\n", profile.name)
+                    }
+                    None => format!("pid={pid}\nprofile={}\n", profile.name),
+                };
+                file.write_all(record.as_bytes())
+                    .map_err(|error| format!("failed to write {}: {error}", lock.path.display()))?;
                 return Ok(lock);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -115,7 +128,7 @@ fn remove_stale_lock(path: &Path) -> Result<bool, String> {
         return Ok(false);
     };
 
-    if process_exists(pid) {
+    if lock_owner_alive(&content, pid) {
         return Ok(false);
     }
 
@@ -135,9 +148,55 @@ pub(crate) fn parse_pid(raw: &str) -> Option<u32> {
 }
 
 pub(crate) fn parse_lock_pid(content: &str) -> Option<u32> {
-    content
-        .lines()
-        .find_map(|line| line.strip_prefix("pid=").and_then(parse_pid))
+    content.lines().find_map(|line| {
+        let rest = line.strip_prefix("pid=")?;
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        parse_pid(&rest[..digits_len])
+    })
+}
+
+pub(crate) fn parse_lock_start_token(content: &str) -> Option<&str> {
+    content.lines().find_map(|line| {
+        let token = line.strip_prefix("start_token=")?.trim();
+        (!token.is_empty()).then_some(token)
+    })
+}
+
+pub(crate) fn lock_owner_alive(content: &str, pid: u32) -> bool {
+    if !process_exists(pid) {
+        return false;
+    }
+    let Some(expected_token) = parse_lock_start_token(content) else {
+        return true;
+    };
+    process_start_token(pid).as_deref() == Some(expected_token)
+}
+
+pub(crate) fn parse_proc_stat_start_token(stat: &str) -> Option<String> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(19).map(ToOwned::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_start_token(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_start_token(&stat)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_start_token(pid: u32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!token.is_empty()).then_some(token)
 }
 
 #[cfg(target_os = "linux")]
@@ -149,8 +208,11 @@ pub(crate) fn process_exists(pid: u32) -> bool {
 pub(crate) fn process_exists(pid: u32) -> bool {
     match Command::new("kill").args(["-0", &pid.to_string()]).output() {
         Ok(output) if output.status.success() => true,
-        Ok(output) => !String::from_utf8_lossy(&output.stderr).contains("No such process"),
-        Err(_) => true,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            stderr.contains("Operation not permitted") || stderr.contains("EPERM")
+        }
+        Err(_) => false,
     }
 }
 
