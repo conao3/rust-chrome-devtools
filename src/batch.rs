@@ -128,7 +128,7 @@ pub(crate) fn execute_batch(options: &BatchOptions) -> Result<BatchRun> {
 
     write_json_line(
         &mut stream,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools-batch","version":"0.1.0"}}}"#,
+        &mcp_initialize_request("chrome-devtools-batch"),
     )?;
     write_json_line(
         &mut stream,

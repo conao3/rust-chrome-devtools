@@ -2422,3 +2422,189 @@ fn close_respawned_daemon_pages_uses_target_id_and_continues_after_error() {
     drop(mcp);
     server.join().unwrap();
 }
+
+#[test]
+fn daemon_bind_order_cleans_up_on_failure_and_mcp_command_returns_err_without_port() {
+    use crate::config::Profile;
+    use crate::daemon::{bind_daemon_listener_and_record_pid, daemon_mcp_command, mcp_command};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cdt-p05-bind-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Case 1: socket bind fails -> PID file must never be written.
+    let bad_socket_dir = dir.join("not-a-socket");
+    std::fs::create_dir_all(&bad_socket_dir).unwrap();
+    let pid_on_bind_fail = dir.join("should-not-exist.pid");
+    let bind_err =
+        bind_daemon_listener_and_record_pid(&bad_socket_dir, &pid_on_bind_fail).unwrap_err();
+    assert!(bind_err.contains("failed to bind"), "{bind_err}");
+    assert!(!pid_on_bind_fail.exists());
+
+    // Case 2: PID write fails -> bound socket must be unlinked.
+    let socket_on_pid_fail = dir.join("cleanup.sock");
+    let bad_pid_dir = dir.join("pid-is-dir");
+    std::fs::create_dir_all(&bad_pid_dir).unwrap();
+    let pid_err =
+        bind_daemon_listener_and_record_pid(&socket_on_pid_fail, &bad_pid_dir).unwrap_err();
+    assert!(!pid_err.is_empty());
+    assert!(!socket_on_pid_fail.exists());
+
+    // Case 3: both succeed.
+    let ok_socket = dir.join("ok.sock");
+    let ok_pid = dir.join("ok.pid");
+    let listener = bind_daemon_listener_and_record_pid(&ok_socket, &ok_pid).unwrap();
+    assert!(ok_socket.exists());
+    assert_eq!(
+        std::fs::read_to_string(&ok_pid).unwrap().trim(),
+        std::process::id().to_string()
+    );
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Empty runtime port state returns Err instead of panicking.
+    let profile = Profile {
+        name: format!("missing-port-{}", std::process::id()),
+        user_data_dir: "/tmp/unused".to_string(),
+        wayland_display: None,
+        disabled_tools: None,
+    };
+    let mcp_err = mcp_command(&profile).unwrap_err();
+    assert!(
+        mcp_err.contains("missing DevTools runtime port"),
+        "{mcp_err}"
+    );
+    let daemon_mcp_err = daemon_mcp_command(&profile).unwrap_err();
+    assert!(
+        daemon_mcp_err.contains("missing DevTools runtime port"),
+        "{daemon_mcp_err}"
+    );
+}
+
+#[test]
+fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields() {
+    use crate::config::Profile;
+    use crate::daemon::{
+        bind_daemon_listener_and_record_pid, daemon_health_path, parse_daemon_health,
+        read_daemon_health, record_daemon_exit, serve_daemon_listener,
+    };
+    use crate::mcp::McpConnection;
+    use crate::router::{
+        McpRuntime, RouterHandle, SessionRegistry, SharedSessions, daemon_initialize_response,
+        mcp_initialize_request,
+    };
+    use std::io::{BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    // Verify MCP initialize payloads advertise CARGO_PKG_VERSION rather than 0.1.0.
+    let pkg_version = env!("CARGO_PKG_VERSION");
+    for client_name in [
+        "chrome-devtools",
+        "chrome-devtools-daemon",
+        "chrome-devtools-batch",
+    ] {
+        let init_req: serde_json::Value =
+            serde_json::from_str(&mcp_initialize_request(client_name)).unwrap();
+        assert_eq!(init_req["params"]["clientInfo"]["name"], client_name);
+        assert_eq!(init_req["params"]["clientInfo"]["version"], pkg_version);
+    }
+    let init_resp: serde_json::Value =
+        serde_json::from_str(&daemon_initialize_response(1)).unwrap();
+    assert_eq!(init_resp["result"]["serverInfo"]["version"], pkg_version);
+
+    // Verify exact token parsing in parse_daemon_health.
+    let sample_health = concat!(
+        "ts=10 exit=ok reason=stop after exit=error and event=respawn mention\n",
+        "ts=11 exit=error_partial reason=ignored\n",
+        "ts=12 event=respawn_partial reason=ignored\n",
+        "ts=13 event=respawn reason=mcp exited\n",
+        "ts=14 exit=error reason=session registry poisoned\n"
+    );
+    let (last, abnormal, respawns) = parse_daemon_health(sample_health).unwrap();
+    assert_eq!(abnormal, 1);
+    assert_eq!(respawns, 1);
+    assert_eq!(last, "ts=14 exit=error reason=session registry poisoned");
+
+    // End-to-end serve_daemon_listener fatal propagation -> AbnormalExits == 1.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cdt-p05-fatal-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("daemon.sock");
+    let pid_path = dir.join("daemon.pid");
+    let listener = bind_daemon_listener_and_record_pid(&socket_path, &pid_path).unwrap();
+
+    let (near, _far) = UnixStream::pair().unwrap();
+    let mcp = McpConnection::start(
+        Box::new(near.try_clone().unwrap()),
+        Box::new(BufReader::new(near)),
+        0,
+    );
+    let child = Command::new("sh")
+        .args(["-c", "sleep 5"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sessions: SharedSessions =
+        Arc::new((Mutex::new(SessionRegistry::default()), Condvar::new()));
+    // Poison the session registry mutex so the next control command triggers DaemonError::Fatal.
+    let sessions_poison = Arc::clone(&sessions);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let (lock, _) = &*sessions_poison;
+        let _guard = lock.lock().unwrap();
+        panic!("poison session registry");
+    }));
+
+    let profile = Profile {
+        name: format!("p05-fatal-{}-{nonce}", std::process::id()),
+        user_data_dir: dir.display().to_string(),
+        wayland_display: None,
+        disabled_tools: None,
+    };
+    let router = RouterHandle::start(
+        profile.clone(),
+        McpRuntime::for_test(child, mcp, 0),
+        Arc::clone(&sessions),
+    );
+    let socket_for_client = socket_path.clone();
+    let client = std::thread::spawn(move || {
+        let mut stream = UnixStream::connect(&socket_for_client).unwrap();
+        stream
+            .write_all(b"__chrome_devtools_daemon__:status\n")
+            .unwrap();
+        let _ = stream.flush();
+    });
+
+    let daemon_result = serve_daemon_listener(&listener, &router, &sessions, &profile);
+    client.join().unwrap();
+    let err = daemon_result.as_ref().unwrap_err();
+    assert!(err.contains("session registry poisoned"), "{err}");
+
+    record_daemon_exit(&profile, &daemon_result);
+    let (recorded_last, recorded_abnormal, recorded_respawns) =
+        read_daemon_health(&profile).unwrap();
+    assert_eq!(recorded_abnormal, 1);
+    assert_eq!(recorded_respawns, 0);
+    assert!(recorded_last.contains("exit=error"), "{recorded_last}");
+    assert!(
+        recorded_last.contains("session registry poisoned"),
+        "{recorded_last}"
+    );
+
+    if let Ok(health_file) = daemon_health_path(&profile) {
+        let _ = std::fs::remove_file(health_file);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

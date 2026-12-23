@@ -257,14 +257,8 @@ fn evaluate_value(client: &mut CdpClient, expression: &str) -> Result<Value, Str
     let result = response
         .get("result")
         .ok_or_else(|| "Runtime.evaluate returned no result".to_string())?;
-    if let Some(details) = result.get("exceptionDetails") {
-        let text = details
-            .get("exception")
-            .and_then(|exception| exception.get("description"))
-            .and_then(|description| description.as_str())
-            .or_else(|| details.get("text").and_then(|text| text.as_str()))
-            .unwrap_or("unknown evaluation error");
-        return Err(format!("expression threw: {text}"));
+    if let Some(error) = result_exception_error(result) {
+        return Err(error);
     }
     Ok(result
         .get("result")
@@ -286,14 +280,8 @@ fn evaluate_object_id(client: &mut CdpClient, expression: &str) -> Result<Option
     let result = response
         .get("result")
         .ok_or_else(|| "Runtime.evaluate returned no result".to_string())?;
-    if let Some(details) = result.get("exceptionDetails") {
-        let text = details
-            .get("exception")
-            .and_then(|exception| exception.get("description"))
-            .and_then(|description| description.as_str())
-            .or_else(|| details.get("text").and_then(|text| text.as_str()))
-            .unwrap_or("unknown evaluation error");
-        return Err(format!("expression threw: {text}"));
+    if let Some(error) = result_exception_error(result) {
+        return Err(error);
     }
     Ok(result
         .get("result")
@@ -304,11 +292,23 @@ fn evaluate_object_id(client: &mut CdpClient, expression: &str) -> Result<Option
 
 /// Releases a remote object once it is no longer needed. Failure does not change whether the caller
 /// succeeds.
+pub(crate) fn release_object_in(client: &mut CdpClient, session_id: Option<&str>, object_id: &str) {
+    let _ = client.call_in(
+        session_id,
+        serde_json::json!({
+            "method": "Runtime.releaseObject",
+            "params": { "objectId": object_id }
+        }),
+    );
+}
+
 fn release_object(client: &mut CdpClient, object_id: &str) {
-    let _ = client.call(serde_json::json!({
-        "method": "Runtime.releaseObject",
-        "params": { "objectId": object_id }
-    }));
+    release_object_in(client, None, object_id);
+}
+
+pub(crate) fn result_exception_error(result: &Value) -> Option<String> {
+    let details = result.get("exceptionDetails")?;
+    Some(format!("expression threw: {}", exception_text(details)))
 }
 
 pub(crate) fn wrap_parenthesized_expression(expression: &str) -> String {
@@ -1893,7 +1893,7 @@ pub(crate) fn evaluate_function_expression(source: &str) -> String {
     )
 }
 
-fn exception_text(details: &Value) -> String {
+pub(crate) fn exception_text(details: &Value) -> String {
     details
         .get("exception")
         .and_then(|exception| exception.get("description"))

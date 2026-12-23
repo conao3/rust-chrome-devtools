@@ -116,13 +116,9 @@ pub(crate) fn is_heavy_mcp_tool(tool: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn request_timeout_for_line(line: &str) -> Duration {
-    let (_, tool) = request_label(line);
-    if is_heavy_mcp_tool(&tool) {
-        mcp_heavy_request_timeout().max(mcp_request_timeout())
-    } else {
-        mcp_request_timeout()
-    }
+    IncomingRequest::parse(line).timeout()
 }
 
 pub(crate) const MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -689,10 +685,19 @@ pub(crate) struct McpRuntime {
     port: u16,
 }
 
+#[cfg(test)]
+impl McpRuntime {
+    pub(crate) fn for_test(child: Child, connection: Arc<McpConnection>, port: u16) -> Self {
+        Self {
+            child,
+            connection,
+            port,
+        }
+    }
+}
+
 pub(crate) fn start_mcp_runtime(profile: &Profile, generation: u64) -> Result<McpRuntime, String> {
-    ensure_chrome(profile)?;
-    let port = current_port(profile)
-        .ok_or_else(|| "runtime port is missing after ensure_chrome".to_string())?;
+    let port = ensure_chrome(profile)?;
     let mut command = daemon_mcp_command(profile)?;
     eprintln!(
         "chrome-devtools {} daemon starting MCP: {:?}",
@@ -914,14 +919,15 @@ impl RouterShared {
     fn forward(
         &self,
         session_id: Option<&str>,
-        line: &str,
+        request: IncomingRequest,
         client_gone: &AtomicBool,
     ) -> Vec<String> {
+        let id = request.id();
         let (mcp, _) = match self.connection() {
             Ok(connection) => connection,
             Err(error) => {
                 eprintln!("warning: failed to self-heal MCP runtime: {error}");
-                return error_response_for_line(line, &error);
+                return error_response_for_id(id, &error);
             }
         };
         match route_request(
@@ -929,7 +935,7 @@ impl RouterShared {
             &self.profile,
             &self.sessions,
             session_id,
-            line,
+            request,
             self.upload_file_cdp_fallback,
         ) {
             Ok(lines) => lines,
@@ -940,7 +946,7 @@ impl RouterShared {
             {
                 eprintln!("warning: MCP queue stalled ({message}); respawning runtime");
                 self.respawn_generation(mcp.generation(), "mcp queue stalled");
-                error_response_for_line(line, &message)
+                error_response_for_id(id, &message)
             }
             Err(message) if message == mcp::TIMEOUT_MESSAGE => {
                 // A request that outlived its timeout may be a slow tool or a hung MCP. A quick
@@ -958,14 +964,14 @@ impl RouterShared {
                         "mcp probe failed after request timeout",
                     );
                 }
-                error_response_for_line(
-                    line,
+                error_response_for_id(
+                    id,
                     &format!(
                         "{message}; the tool may still have completed in the background (e.g. screenshot files may still be written); its late result is discarded"
                     ),
                 )
             }
-            Err(message) => error_response_for_line(line, &message),
+            Err(message) => error_response_for_id(id, &message),
         }
     }
 }
@@ -1054,7 +1060,8 @@ impl Diagnostics {
 fn record_forward_diagnostic(
     diagnostics: &Mutex<Diagnostics>,
     session_id: Option<&str>,
-    line: &str,
+    method: &str,
+    tool: &str,
     total: Duration,
     in_flight_at_start: usize,
 ) {
@@ -1063,33 +1070,14 @@ fn record_forward_diagnostic(
         .map(|mut diagnostics| diagnostics.record_forward(total, diagnostic_window()))
         .unwrap_or(0);
     if total >= forward_warn_latency() {
-        let (method, tool) = request_label(line);
         eprintln!(
             "warning: slow forward method={} tool={} session={} total_ms={} in_flight_at_start={in_flight_at_start} max_forward_latency_ms={max_ms}",
-            log_escape(&method),
-            log_escape(&tool),
+            log_escape(method),
+            log_escape(tool),
             session_id.unwrap_or(""),
             total.as_millis()
         );
     }
-}
-
-fn request_label(line: &str) -> (String, String) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return ("invalid".to_string(), String::new());
-    };
-    let method = value
-        .get("method")
-        .and_then(|method| method.as_str())
-        .unwrap_or("")
-        .to_string();
-    let tool = value
-        .get("params")
-        .and_then(|params| params.get("name"))
-        .and_then(|name| name.as_str())
-        .unwrap_or("")
-        .to_string();
-    (method, tool)
 }
 
 pub(crate) struct InFlightGuard {
@@ -1133,30 +1121,32 @@ impl RouterHandle {
     pub(crate) fn enqueue_forward(
         &self,
         session_id: Option<&str>,
-        line: &str,
+        request: IncomingRequest,
     ) -> Result<ForwardResponse, DaemonError> {
         let (response_tx, response_rx) = mpsc::channel();
         let client_gone = Arc::new(AtomicBool::new(false));
         let client_gone_for_thread = Arc::clone(&client_gone);
         let shared = Arc::clone(&self.shared);
-        let disconnect_grace = request_timeout_for_line(line)
+        let disconnect_grace = request
+            .timeout()
             .saturating_add(mcp_probe_timeout())
             .max(mcp_gate_timeout());
+        let (method_label, tool_label) = request.label();
         let session_id = session_id.map(|id| id.to_string());
-        let line = line.to_string();
         let started_at = Instant::now();
         let (in_flight_guard, in_flight_at_start) = InFlightGuard::enter(&shared.in_flight);
         thread::Builder::new()
             .name("mcp-forward".to_string())
             .spawn(move || {
                 let in_flight = in_flight_guard;
-                let lines = shared.forward(session_id.as_deref(), &line, &client_gone_for_thread);
+                let lines = shared.forward(session_id.as_deref(), request, &client_gone_for_thread);
                 let _ = response_tx.send(Ok(lines));
                 drop(in_flight);
                 record_forward_diagnostic(
                     &shared.diagnostics,
                     session_id.as_deref(),
-                    &line,
+                    &method_label,
+                    &tool_label,
                     started_at.elapsed(),
                     in_flight_at_start,
                 );
@@ -1270,8 +1260,8 @@ fn page_scoped_tool(mcp: &McpConnection, name: &str) -> Result<bool, String> {
         .any(|tool| tool.name == name && runs_on_session_page(name, tool.takes_page_id)))
 }
 
-fn forward_line(mcp: &McpConnection, line: &str) -> Result<Vec<String>, String> {
-    mcp.forward(line, request_timeout_for_line(line))
+fn forward_line(mcp: &McpConnection, line: &str, timeout: Duration) -> Result<Vec<String>, String> {
+    mcp.forward(line, timeout)
 }
 
 fn mcp_call(mcp: &McpConnection, request: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2128,11 +2118,13 @@ fn log_unmatched_disabled_tools(disabled: &DisabledTools, tools_list_line: &str)
     });
 }
 
-/// The daemon's answer to a client `tools/call` of a disabled tool, or `None` when `line` is not
+/// The daemon's answer to a client `tools/call` of a disabled tool, or `None` when `value` is not
 /// one.
-fn disabled_tool_response(profile: &Profile, line: &str) -> Option<Vec<String>> {
-    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
-    let tool = called_tool(&value)?;
+fn disabled_tool_response_for_value(
+    profile: &Profile,
+    value: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let tool = called_tool(value)?;
     let message = if INTERNAL_TOOLS.contains(&tool) {
         internal_call_error(tool)
     } else {
@@ -2555,13 +2547,12 @@ fn run_native_tool(
     }
 }
 
-pub(crate) fn try_native_tool(
+pub(crate) fn try_native_tool_value(
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: Option<&str>,
-    line: &str,
+    value: &serde_json::Value,
 ) -> Option<Vec<String>> {
-    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     if value.get("method").and_then(|method| method.as_str()) != Some("tools/call") {
         return None;
     }
@@ -2929,10 +2920,8 @@ fn request_error_line(value: &serde_json::Value, message: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn error_response_for_line(line: &str, message: &str) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .map(|value| request_error_line(&value, message))
+fn error_response_for_id(id: Option<serde_json::Value>, message: &str) -> Vec<String> {
+    id.map(|id| vec![jsonrpc_error_response(id, -32000, message)])
         .unwrap_or_default()
 }
 
@@ -3046,12 +3035,12 @@ impl Drop for UploadFileLog {
     }
 }
 
-/// The log of an `upload_file` call, or `None` when the line is not one.
-pub(crate) fn upload_file_log_for_line(
-    line: &str,
+/// The log of an `upload_file` call, or `None` when `value` is not one.
+pub(crate) fn upload_file_log_for_value(
+    value: Option<&serde_json::Value>,
     session_id: Option<&str>,
 ) -> Option<UploadFileLog> {
-    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let value = value?;
     let is_upload_file = value.get("method").and_then(|method| method.as_str())
         == Some("tools/call")
         && value
@@ -3059,7 +3048,7 @@ pub(crate) fn upload_file_log_for_line(
             .and_then(|params| params.get("name"))
             .and_then(|name| name.as_str())
             == Some("upload_file");
-    is_upload_file.then(|| UploadFileLog::new(&value, session_id))
+    is_upload_file.then(|| UploadFileLog::new(value, session_id))
 }
 
 fn end_upload_file_log(log: &mut Option<UploadFileLog>, outcome: UploadFileOutcome) {
@@ -3209,15 +3198,17 @@ fn route_request(
     profile: &Profile,
     sessions: &SharedSessions,
     session_id: Option<&str>,
-    line: &str,
+    request: IncomingRequest,
     upload_file_cdp_fallback: bool,
 ) -> Result<Vec<String>, String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return forward_line(mcp, line);
+    let timeout = request.timeout();
+    let IncomingRequest { raw, value } = request;
+    let Some(value) = value else {
+        return forward_line(mcp, &raw, timeout);
     };
     let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if method == "tools/list" {
-        let mut lines = forward_line(mcp, line)?;
+        let mut lines = forward_line(mcp, &raw, timeout)?;
         if let Some(last) = lines.last_mut() {
             *last = strip_page_id_schema(last);
             *last = inject_native_tool_defs(last);
@@ -3228,7 +3219,7 @@ fn route_request(
         return Ok(lines);
     }
     if method != "tools/call" {
-        return forward_line(mcp, line);
+        return forward_line(mcp, &raw, timeout);
     }
     let name = value
         .get("params")
@@ -3238,19 +3229,21 @@ fn route_request(
         .to_string();
     let page_scoped = page_scoped_tool(mcp, &name)?;
     match name.as_str() {
-        "new_page" => route_new_page(mcp, profile, sessions, session_id, value),
+        "new_page" => route_new_page(mcp, profile, sessions, session_id, value, timeout),
         "list_pages" => {
             let lines = {
                 let _tabs = tab_changes();
-                forward_line(mcp, line)?
+                forward_line(mcp, &raw, timeout)?
             };
             Ok(annotate_session_page(
                 lines,
                 session_id.and_then(|id| session_page(sessions, id)),
             ))
         }
-        "select_page" => route_select_page(mcp, profile, sessions, session_id, &value, line),
-        "close_page" => route_close_page(mcp, sessions, session_id, &value),
+        "select_page" => {
+            route_select_page(mcp, profile, sessions, session_id, &value, &raw, timeout)
+        }
+        "close_page" => route_close_page(mcp, sessions, session_id, &value, timeout),
         other if runs_natively(other, value.pointer("/params/arguments")) => {
             let Some(session_id) = session_id else {
                 return Err("native tool requires a bound session".to_string());
@@ -3264,7 +3257,7 @@ fn route_request(
                     true,
                 ));
             }
-            try_native_tool(profile, sessions, Some(session_id), line)
+            try_native_tool_value(profile, sessions, Some(session_id), &value)
                 .ok_or_else(|| format!("failed to route native tool: {other}"))
         }
         _ if page_scoped => {
@@ -3317,7 +3310,7 @@ fn route_request(
             } else {
                 None
             };
-            let lines = forward_line(mcp, &forwarded.to_string())?;
+            let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
             let lines = if let Some(request_id) = upload_request_id.as_deref() {
                 let needs_fallback =
                     lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true);
@@ -3391,7 +3384,7 @@ fn route_request(
                 Ok(lines)
             }
         }
-        _ => forward_line(mcp, line),
+        _ => forward_line(mcp, &raw, timeout),
     }
 }
 
@@ -3409,6 +3402,7 @@ fn route_new_page(
     sessions: &SharedSessions,
     session_id: Option<&str>,
     value: serde_json::Value,
+    timeout: Duration,
 ) -> Result<Vec<String>, String> {
     let mut forwarded = value;
     let url = forwarded
@@ -3436,7 +3430,7 @@ fn route_new_page(
     let before = port
         .and_then(|port| cdp::page_target_ids(port).ok())
         .unwrap_or_default();
-    let lines = forward_line(mcp, &forwarded.to_string())?;
+    let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
     if let (Some(session_id), Some(last)) = (session_id, lines.last()) {
         if !response_is_error(last) {
             if let Ok(response) = serde_json::from_str::<serde_json::Value>(last) {
@@ -3465,6 +3459,7 @@ fn route_select_page(
     session_id: Option<&str>,
     value: &serde_json::Value,
     line: &str,
+    timeout: Duration,
 ) -> Result<Vec<String>, String> {
     let requested = value
         .get("params")
@@ -3472,7 +3467,7 @@ fn route_select_page(
         .and_then(|arguments| arguments.get("pageId"))
         .and_then(|page_id| page_id.as_u64());
     let _tabs = tab_changes();
-    let lines = forward_line(mcp, line)?;
+    let lines = forward_line(mcp, line, timeout)?;
     if let (Some(session_id), Some(page_id)) = (session_id, requested) {
         let errored = lines.last().is_none_or(|last| response_is_error(last));
         if !errored {
@@ -3506,6 +3501,7 @@ fn route_close_page(
     sessions: &SharedSessions,
     session_id: Option<&str>,
     value: &serde_json::Value,
+    timeout: Duration,
 ) -> Result<Vec<String>, String> {
     let mut forwarded = value.clone();
     let requested = forwarded
@@ -3523,7 +3519,7 @@ fn route_close_page(
         _ => None,
     };
     let _tabs = tab_changes();
-    let lines = forward_line(mcp, &forwarded.to_string())?;
+    let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
     if let (Some(session_id), Some(page_id)) = (session_id, page_id) {
         if session_page(sessions, session_id) == Some(page_id) {
             let (lock, _) = &**sessions;
@@ -3775,8 +3771,10 @@ pub(crate) fn handle_daemon_client(
             }
         }
 
-        if json_has_method(line, "initialize") {
-            if let Some(id) = extract_jsonrpc_id_value(line) {
+        let request = IncomingRequest::parse(line);
+
+        if request.has_method("initialize") {
+            if let Some(id) = request.id() {
                 let response = daemon_initialize_response(id);
                 stream
                     .write_all(response.as_bytes())
@@ -3790,34 +3788,35 @@ pub(crate) fn handle_daemon_client(
             }
             continue;
         }
-        if json_has_method(line, "notifications/initialized") {
+        if request.has_method("notifications/initialized") {
             continue;
         }
 
-        let forwarded = sanitize_outgoing_request(line);
         // A disabled tool is refused before anything else, so it never reaches MCP or the
         // daemon-native path, whichever session (if any) the client has bound.
-        if json_has_method(&forwarded, "tools/call") {
-            if let Some(lines) = disabled_tool_response(profile, &forwarded) {
-                drop(upload_file_log_for_line(&forwarded, bound.id.as_deref()));
-                for response_line in lines {
-                    stream
-                        .write_all(response_line.as_bytes())
-                        .and_then(|_| stream.write_all(b"\n"))
-                        .and_then(|_| stream.flush())
-                        .map_err(|error| {
-                            DaemonError::Client(format!(
-                                "failed to write daemon client response: {error}"
-                            ))
-                        })?;
+        if request.has_method("tools/call") {
+            if let Some(value) = request.value() {
+                if let Some(lines) = disabled_tool_response_for_value(profile, value) {
+                    drop(upload_file_log_for_value(Some(value), bound.id.as_deref()));
+                    for response_line in lines {
+                        stream
+                            .write_all(response_line.as_bytes())
+                            .and_then(|_| stream.write_all(b"\n"))
+                            .and_then(|_| stream.flush())
+                            .map_err(|error| {
+                                DaemonError::Client(format!(
+                                    "failed to write daemon client response: {error}"
+                                ))
+                            })?;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
-        if bound.id.is_none() && !json_has_method(&forwarded, "tools/list") {
+        if bound.id.is_none() && !request.has_method("tools/list") {
             // An upload_file refused here still gets its start and end lines.
-            drop(upload_file_log_for_line(&forwarded, None));
-            if let Some(id) = extract_jsonrpc_id_value(&forwarded) {
+            drop(upload_file_log_for_value(request.value(), None));
+            if let Some(id) = request.id() {
                 let response =
                     jsonrpc_error_response(id, -32000, "session bind required for MCP forwarding");
                 stream
@@ -3834,7 +3833,10 @@ pub(crate) fn handle_daemon_client(
         }
         // Daemon-native tools bypass MCP and run CDP directly on the connection thread, so they run
         // concurrently even while a heavy tool is blocking MCP's serial queue.
-        if let Some(lines) = try_native_tool(profile, sessions, bound.id.as_deref(), &forwarded) {
+        if let Some(lines) = request
+            .value()
+            .and_then(|value| try_native_tool_value(profile, sessions, bound.id.as_deref(), value))
+        {
             for response_line in lines {
                 stream
                     .write_all(response_line.as_bytes())
@@ -3855,11 +3857,15 @@ pub(crate) fn handle_daemon_client(
             continue;
         }
 
-        let response = match router.enqueue_forward(bound.id.as_deref(), &forwarded) {
+        let upload_value = request.value().cloned();
+        let response = match router.enqueue_forward(bound.id.as_deref(), request) {
             Ok(response) => response,
             Err(error) => {
                 // The router is gone; an upload_file that never reaches it still gets its lines.
-                drop(upload_file_log_for_line(&forwarded, bound.id.as_deref()));
+                drop(upload_file_log_for_value(
+                    upload_value.as_ref(),
+                    bound.id.as_deref(),
+                ));
                 return Err(error);
             }
         };
@@ -4191,6 +4197,27 @@ pub(crate) fn roots_list_response(id: impl Into<serde_json::Value>) -> String {
     .to_string()
 }
 
+pub(crate) fn mcp_initialize_request(client_name: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {
+                "roots": {
+                    "listChanged": false
+                }
+            },
+            "clientInfo": {
+                "name": client_name,
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+    .to_string()
+}
+
 pub(crate) fn daemon_initialize_response(id: impl Into<serde_json::Value>) -> String {
     serde_json::json!({
         "jsonrpc": "2.0",
@@ -4200,7 +4227,7 @@ pub(crate) fn daemon_initialize_response(id: impl Into<serde_json::Value>) -> St
             "capabilities": {},
             "serverInfo": {
                 "name": "chrome-devtools-daemon",
-                "version": "0.1.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         }
     })
@@ -4223,42 +4250,90 @@ pub(crate) fn jsonrpc_error_response(
     .to_string()
 }
 
+pub(crate) struct IncomingRequest {
+    raw: String,
+    value: Option<serde_json::Value>,
+}
+
+impl IncomingRequest {
+    pub(crate) fn parse(line: &str) -> Self {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Self {
+                raw: line.to_string(),
+                value: None,
+            };
+        };
+        let stripped = value
+            .as_object_mut()
+            .filter(|obj| obj.get("method").and_then(|m| m.as_str()) == Some("tools/call"))
+            .and_then(|obj| obj.get_mut("params"))
+            .and_then(|p| p.as_object_mut())
+            .filter(|params| params.get("name").and_then(|n| n.as_str()) == Some("new_page"))
+            .and_then(|params| params.get_mut("arguments"))
+            .and_then(|a| a.as_object_mut())
+            .and_then(|args| args.remove("isolatedContext"))
+            .is_some();
+        let raw = if stripped {
+            eprintln!(
+                "warning: stripped 'isolatedContext' from new_page; isolated browser contexts disable extensions"
+            );
+            serde_json::to_string(&value).unwrap_or_else(|_| line.to_string())
+        } else {
+            line.to_string()
+        };
+        Self {
+            raw,
+            value: Some(value),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_raw(self) -> String {
+        self.raw
+    }
+
+    pub(crate) fn value(&self) -> Option<&serde_json::Value> {
+        self.value.as_ref()
+    }
+
+    pub(crate) fn method(&self) -> Option<&str> {
+        self.value.as_ref()?.get("method")?.as_str()
+    }
+
+    pub(crate) fn has_method(&self, expected: &str) -> bool {
+        self.method() == Some(expected)
+    }
+
+    pub(crate) fn id(&self) -> Option<serde_json::Value> {
+        self.value.as_ref()?.get("id").cloned()
+    }
+
+    pub(crate) fn tool_name(&self) -> Option<&str> {
+        called_tool(self.value.as_ref()?)
+    }
+
+    pub(crate) fn label(&self) -> (String, String) {
+        if self.value.is_none() {
+            return ("invalid".to_string(), String::new());
+        }
+        (
+            self.method().unwrap_or("").to_string(),
+            self.tool_name().unwrap_or("").to_string(),
+        )
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        if self.tool_name().is_some_and(is_heavy_mcp_tool) {
+            mcp_heavy_request_timeout().max(mcp_request_timeout())
+        } else {
+            mcp_request_timeout()
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn sanitize_outgoing_request(line: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return line.to_string();
-    };
-    let Some(obj) = value.as_object_mut() else {
-        return line.to_string();
-    };
-    let method_is_tools_call = obj
-        .get("method")
-        .and_then(|m| m.as_str())
-        .map(|m| m == "tools/call")
-        .unwrap_or(false);
-    if !method_is_tools_call {
-        return line.to_string();
-    }
-    let Some(params) = obj.get_mut("params").and_then(|p| p.as_object_mut()) else {
-        return line.to_string();
-    };
-    let name_is_new_page = params
-        .get("name")
-        .and_then(|n| n.as_str())
-        .map(|n| n == "new_page")
-        .unwrap_or(false);
-    if !name_is_new_page {
-        return line.to_string();
-    }
-    let Some(args) = params.get_mut("arguments").and_then(|a| a.as_object_mut()) else {
-        return line.to_string();
-    };
-    if args.remove("isolatedContext").is_none() {
-        return line.to_string();
-    }
-    eprintln!(
-        "warning: stripped 'isolatedContext' from new_page; isolated browser contexts disable extensions"
-    );
-    serde_json::to_string(&value).unwrap_or_else(|_| line.to_string())
+    IncomingRequest::parse(line).into_raw()
 }
 
 pub(crate) fn json_method_starts_with(line: &str, prefix: &str) -> bool {

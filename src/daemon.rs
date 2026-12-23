@@ -100,19 +100,33 @@ pub(crate) fn record_daemon_respawn(profile: &Profile, reason: &str) {
     }
 }
 
-pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, usize)> {
-    let path = daemon_health_path(profile).ok()?;
-    let content = fs::read_to_string(path).ok()?;
+fn health_line_has_token(line: &str, expected: &str) -> bool {
+    line.split_whitespace()
+        .take_while(|token| !token.starts_with("reason="))
+        .any(|token| token == expected)
+}
+
+pub(crate) fn parse_daemon_health(content: &str) -> Option<(String, usize, usize)> {
     let abnormal = content
         .lines()
-        .filter(|line| line.contains("exit=error"))
+        .filter(|line| health_line_has_token(line, "exit=error"))
         .count();
     let respawns = content
         .lines()
-        .filter(|line| line.contains("event=respawn"))
+        .filter(|line| health_line_has_token(line, "event=respawn"))
         .count();
-    let last = content.lines().last()?.to_string();
+    let last = content
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .to_string();
     Some((last, abnormal, respawns))
+}
+
+pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, usize)> {
+    let path = daemon_health_path(profile).ok()?;
+    let content = fs::read_to_string(path).ok()?;
+    parse_daemon_health(&content)
 }
 
 pub(crate) fn read_runtime_port(profile: &Profile) -> Option<u16> {
@@ -246,14 +260,7 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         Arc::new((Mutex::new(SessionRegistry::default()), Condvar::new()));
     let router = RouterHandle::start(profile.clone(), mcp_runtime, Arc::clone(&sessions));
 
-    write_private_file_atomically(&pid_path, format!("{}\n", std::process::id()).as_bytes())?;
-
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|error| format!("failed to bind {}: {error}", socket_path.display()))?;
-    set_private_file_permissions(&socket_path)?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("failed to configure {}: {error}", socket_path.display()))?;
+    let listener = bind_daemon_listener_and_record_pid(&socket_path, &pid_path)?;
 
     let sessions_for_reaper = Arc::clone(&sessions);
     let router_for_reaper = router.clone();
@@ -270,11 +277,27 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         }
     });
 
+    let daemon_result = serve_daemon_listener(&listener, &router, &sessions, profile);
+
+    drop(runtime);
+    record_daemon_exit(profile, &daemon_result);
+    daemon_result
+}
+
+pub(crate) fn serve_daemon_listener(
+    listener: &UnixListener,
+    router: &RouterHandle,
+    sessions: &SharedSessions,
+    profile: &Profile,
+) -> Result<(), String> {
     let stopping = Arc::new(AtomicBool::new(false));
-    let (stop_tx, stop_rx) = mpsc::channel();
-    let daemon_result = Ok(());
+    let (stop_tx, stop_rx) = mpsc::channel::<Result<(), String>>();
+    let mut daemon_result = Ok(());
     while !stopping.load(Ordering::SeqCst) {
-        if stop_rx.try_recv().is_ok() {
+        if let Ok(result) = stop_rx.try_recv() {
+            if daemon_result.is_ok() && result.is_err() {
+                daemon_result = result;
+            }
             break;
         }
         let stream = match listener.accept() {
@@ -293,7 +316,7 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
             continue;
         }
         let router = router.clone();
-        let sessions = Arc::clone(&sessions);
+        let sessions = Arc::clone(sessions);
         let profile = profile.clone();
         let stop_tx = stop_tx.clone();
         let stopping = Arc::clone(&stopping);
@@ -301,8 +324,8 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
             move || match handle_daemon_client(stream, router, &sessions, &profile) {
                 Ok(false) => {}
                 Ok(true) => {
+                    let _ = stop_tx.send(Ok(()));
                     stopping.store(true, Ordering::SeqCst);
-                    let _ = stop_tx.send(());
                 }
                 Err(DaemonError::Client(message)) => {
                     eprintln!(
@@ -312,16 +335,41 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
                 }
                 Err(DaemonError::Fatal(message)) => {
                     eprintln!("error: daemon client fatal error: {message}");
+                    let _ = stop_tx.send(Err(message));
                     stopping.store(true, Ordering::SeqCst);
-                    let _ = stop_tx.send(());
                 }
             },
         );
     }
 
-    drop(runtime);
-    record_daemon_exit(profile, &daemon_result);
+    while let Ok(result) = stop_rx.try_recv() {
+        if daemon_result.is_ok() && result.is_err() {
+            daemon_result = result;
+        }
+    }
     daemon_result
+}
+
+pub(crate) fn bind_daemon_listener_and_record_pid(
+    socket_path: &Path,
+    pid_path: &Path,
+) -> Result<UnixListener, String> {
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|error| format!("failed to bind {}: {error}", socket_path.display()))?;
+    let result = (|| -> Result<(), String> {
+        set_private_file_permissions(socket_path)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("failed to configure {}: {error}", socket_path.display()))?;
+        write_private_file_atomically(pid_path, format!("{}\n", std::process::id()).as_bytes())
+    })();
+    if let Err(error) = result {
+        drop(listener);
+        let _ = fs::remove_file(socket_path);
+        let _ = fs::remove_file(pid_path);
+        return Err(error);
+    }
+    Ok(listener)
 }
 
 pub(crate) struct DaemonRuntimeGuard {
@@ -349,10 +397,7 @@ pub(crate) fn initialize_daemon_mcp(
     mcp_stdin: &mut impl Write,
     mcp_reader: &mut impl BufRead,
 ) -> Result<(), String> {
-    write_json_line(
-        mcp_stdin,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools-daemon","version":"0.1.0"}}}"#,
-    )?;
+    write_json_line(mcp_stdin, &mcp_initialize_request("chrome-devtools-daemon"))?;
     read_response(mcp_reader, mcp_stdin, 1)?;
     write_json_line(
         mcp_stdin,
@@ -471,15 +516,13 @@ pub(crate) fn bind_session(
 
 pub(crate) fn list_mcp_tools_via_daemon(profile: &Profile) -> Result<String, String> {
     ensure_daemon(profile)?;
-    let request = concat!(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools","version":"0.1.0"}}}"#,
-        "\n",
+    let request = format!(
+        "{}\n{}\n{}\n",
+        mcp_initialize_request("chrome-devtools"),
         r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
-        "\n",
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        "\n",
     );
-    let response = send_daemon_request(profile, request)?;
+    let response = send_daemon_request(profile, &request)?;
     response
         .lines()
         .rev()
@@ -771,19 +814,19 @@ pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, Str
 
 /// Starts Chrome for the profile unless one already answers, in the profile's default display
 /// mode (see default_display_mode_for).
-pub(crate) fn ensure_chrome(profile: &Profile) -> Result<(), String> {
+pub(crate) fn ensure_chrome(profile: &Profile) -> Result<u16, String> {
     ensure_chrome_with_display(profile, default_display_mode_for(profile)?)
 }
 
 pub(crate) fn ensure_chrome_with_display(
     profile: &Profile,
     mode: DisplayMode,
-) -> Result<(), String> {
-    if reusable_chrome_port(profile)?.is_some() {
-        return Ok(());
+) -> Result<u16, String> {
+    if let Some(port) = reusable_chrome_port(profile)? {
+        return Ok(port);
     }
     let target = resolve_launch_target(profile, mode)?;
-    launch_chrome(profile, &target).map(|_| ())
+    launch_chrome(profile, &target)
 }
 
 pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<u16, String> {
@@ -945,10 +988,7 @@ pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
             .ok_or_else(|| "failed to open chrome-devtools-mcp stdout".to_string())?;
         let mut reader = BufReader::new(stdout);
 
-        write_json_line(
-            &mut stdin,
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"roots":{"listChanged":false}},"clientInfo":{"name":"chrome-devtools","version":"0.1.0"}}}"#,
-        )?;
+        write_json_line(&mut stdin, &mcp_initialize_request("chrome-devtools"))?;
         read_response(&mut reader, &mut stdin, 1)?;
 
         write_json_line(
@@ -1019,8 +1059,12 @@ pub(crate) fn mcp_command(profile: &Profile) -> Result<Command, String> {
         _ => node_options,
     };
     command.env("NODE_OPTIONS", merged);
-    let port = current_port(profile)
-        .expect("ensure_chrome must run before mcp_command so the runtime port is recorded");
+    let port = current_port(profile).ok_or_else(|| {
+        format!(
+            "missing DevTools runtime port for profile {}; run ensure_chrome before starting MCP",
+            profile.name
+        )
+    })?;
     command
         .arg("--browser-url")
         .arg(format!("http://127.0.0.1:{port}"))

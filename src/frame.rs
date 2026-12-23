@@ -1,4 +1,4 @@
-use crate::cdp::CdpClient;
+use crate::cdp::{CdpClient, release_object_in, result_exception_error};
 use serde_json::Value;
 use std::thread;
 use std::time::Duration;
@@ -55,24 +55,7 @@ impl Located {
 }
 
 fn release_object(client: &mut CdpClient, scope: &FrameScope, object_id: &str) {
-    let _ = client.call_in(
-        scope.session_id.as_deref(),
-        serde_json::json!({
-            "method": "Runtime.releaseObject",
-            "params": { "objectId": object_id }
-        }),
-    );
-}
-
-fn exception_text(result: &Value) -> Option<String> {
-    let details = result.get("exceptionDetails")?;
-    let text = details
-        .get("exception")
-        .and_then(|exception| exception.get("description"))
-        .and_then(|description| description.as_str())
-        .or_else(|| details.get("text").and_then(|text| text.as_str()))
-        .unwrap_or("unknown evaluation error");
-    Some(format!("expression threw: {text}"))
+    release_object_in(client, scope.session_id.as_deref(), object_id);
 }
 
 fn evaluate_in(
@@ -95,7 +78,7 @@ fn evaluate_in(
     let result = response
         .get("result")
         .ok_or_else(|| "Runtime.evaluate returned no result".to_string())?;
-    if let Some(error) = exception_text(result) {
+    if let Some(error) = result_exception_error(result) {
         return Err(error);
     }
     Ok(result.get("result").cloned().unwrap_or(Value::Null))
@@ -121,7 +104,7 @@ pub(crate) fn call_on(
     let result = response
         .get("result")
         .ok_or_else(|| "Runtime.callFunctionOn returned no result".to_string())?;
-    if let Some(error) = exception_text(result) {
+    if let Some(error) = result_exception_error(result) {
         return Err(error);
     }
     Ok(result
@@ -241,10 +224,6 @@ fn enter_frame(
     frame_id: &str,
     selector: &str,
 ) -> Result<FrameScope, String> {
-    client.call_in(
-        None,
-        serde_json::json!({ "method": "Target.getTargets", "params": {} }),
-    )?;
     let attached = client.call_in(
         None,
         serde_json::json!({
