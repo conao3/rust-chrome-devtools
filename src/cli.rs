@@ -2,7 +2,7 @@ use crate::batch::*;
 use crate::config::*;
 use crate::daemon::*;
 use crate::display::*;
-use crate::error::{Result, other, target};
+use crate::error::{Result, other, parameter, target};
 use crate::grammar;
 use crate::lock::*;
 use crate::output::{self, OutputFormat, Response};
@@ -313,10 +313,13 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
             "list-sessions",
             all_sessions(&profiles_in_scope(config, args.profile.as_deref())?)?,
         ),
-        Command::Session(SessionCommand::Close(args)) => done(
-            "close-session",
-            close_session(&profile(config, &args.profile)?, &args.session_id)?,
-        ),
+        Command::Session(SessionCommand::Close(args)) => {
+            crate::router::validate_session_id(&args.session_id).map_err(parameter)?;
+            done(
+                "close-session",
+                close_session(&profile(config, &args.profile)?, &args.session_id)?,
+            )
+        }
         Command::Mcp(McpCommand::ListTools(args)) => {
             let response = list_mcp_tools_via_daemon(&profile(config, &args.profile)?)?;
             done("list-tools", tools_output(&response)?)
@@ -338,6 +341,7 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
         }
         Command::Mcp(McpCommand::RunBatch(args)) => run_batch(config, args),
         Command::Mcp(McpCommand::ForwardRequests(args)) => {
+            crate::router::validate_session_id(&args.session_id).map_err(parameter)?;
             call_daemon(&profile(config, &args.profile)?, &args.session_id)?;
             std::process::exit(0);
         }
@@ -608,6 +612,7 @@ fn profiles_in_scope(config: &Config, name: Option<&str>) -> Result<Vec<Profile>
 }
 
 fn run_batch(config: &Config, args: RunBatchArgs) -> Result<Dispatched> {
+    crate::router::validate_session_id(&args.session_id).map_err(parameter)?;
     let steps = parse_steps(&args.steps)?;
     let options = BatchOptions {
         profile: profile(config, &args.profile)?,

@@ -4549,3 +4549,62 @@ fn evaluate_script_runs_on_the_daemon_and_uid_args_still_reach_mcp() {
     );
     assert!(!daemon_stderr(&env).contains("evaluated page="));
 }
+
+#[test]
+fn upload_file_fallback_rejects_paths_outside_allowed_roots_and_socket_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut env = TestEnv::new_with_upload_file_fallback("uploadsec");
+    env.start_daemon();
+
+    let daemon_dir_mode = fs::symlink_metadata(env.home.join(".cache/chrome-devtools/daemons"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(daemon_dir_mode, 0o700);
+    let socket_mode = fs::symlink_metadata(env.socket_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(socket_mode, 0o600);
+
+    let session = env.create_session();
+    let outside_link = env.home.join("hosts-link.txt");
+    std::os::unix::fs::symlink("/etc/hosts", &outside_link).unwrap();
+    let subdir = env.home.join("upload-dir");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let token = uid_token(&tool_call(
+        &mut stream,
+        90,
+        "take_snapshot",
+        serde_json::json!({}),
+    ));
+
+    for (id, bad_path) in [
+        (91, "/etc/hosts".to_string()),
+        (92, "relative/file.png".to_string()),
+        (93, subdir.to_str().unwrap().to_string()),
+        (94, outside_link.to_str().unwrap().to_string()),
+    ] {
+        let upload = tool_call(
+            &mut stream,
+            id,
+            "upload_file",
+            serde_json::json!({"uid": token, "filePath": bad_path}),
+        );
+        assert_eq!(
+            upload["result"]["isError"],
+            serde_json::json!(true),
+            "expected error for {bad_path}: {upload}"
+        );
+    }
+    assert!(
+        env.devtools[0].file_input_calls().is_empty(),
+        "DOM.setFileInputFiles must not be invoked for disallowed paths: {:?}",
+        env.devtools[0].file_input_calls()
+    );
+}

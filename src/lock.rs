@@ -42,19 +42,27 @@ pub(crate) fn acquire_profile_lock_in(
 ) -> Result<ProfileLock, String> {
     let path = profile_lock_path_in(cache_root, profile);
     let lock_dir = cache_root.join("locks");
-    fs::create_dir_all(&lock_dir)
-        .map_err(|error| format!("failed to create {}: {error}", lock_dir.display()))?;
+    ensure_private_dir(cache_root)?;
+    ensure_private_dir(&lock_dir)?;
 
     // Keep the guard inode stable. All current clients serialize check/delete/create of the
     // separate PID file; the kernel releases the guard even if its owner is killed.
     let guard_path = path.with_extension("lock.guard");
-    let guard = OpenOptions::new()
+    let mut guard_options = OpenOptions::new();
+    guard_options
         .read(true)
         .write(true)
         .create(true)
-        .truncate(false)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        guard_options.mode(0o600);
+    }
+    let guard = guard_options
         .open(&guard_path)
         .map_err(|error| format!("failed to open {}: {error}", guard_path.display()))?;
+    set_private_file_permissions(&guard_path)?;
     let timeout = lock_timeout();
     let started = Instant::now();
     let blocked = || {
@@ -76,12 +84,20 @@ pub(crate) fn acquire_profile_lock_in(
     }
 
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut lock_options = OpenOptions::new();
+        lock_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_options.mode(0o600);
+        }
+        match lock_options.open(&path) {
             Ok(mut file) => {
                 let lock = ProfileLock {
                     path,
                     _guard: guard,
                 };
+                set_private_file_permissions(&lock.path)?;
                 let pid = std::process::id();
                 let record = match process_start_token(pid) {
                     Some(token) => {

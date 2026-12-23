@@ -1662,3 +1662,92 @@ fn native_definitions_replace_mcp_definitions_of_the_same_name() {
     }
     assert!(!injected.contains(r#""description":"mcp""#), "{injected}");
 }
+
+#[test]
+fn allowed_output_path_and_save_script_output_reject_symlinks_and_non_regular_files() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = env::temp_dir().join(format!("cdt-out-sec-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let victim = root.join("victim.txt");
+    std::fs::write(&victim, "original").unwrap();
+
+    let png_link = root.join("shot.png");
+    std::os::unix::fs::symlink(&victim, &png_link).unwrap();
+    let err = allowed_output_path(&png_link, "screenshot_quiet").unwrap_err();
+    assert!(err.contains("symbolic link"), "{err}");
+
+    let subdir = root.join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let dir_err = allowed_output_path(&subdir, "print_pdf_quiet").unwrap_err();
+    assert!(dir_err.contains("regular file"), "{dir_err}");
+
+    let json_link = root.join("result.json");
+    std::os::unix::fs::symlink(&victim, &json_link).unwrap();
+    let raw_input = root.join("result.txt");
+    let script_err = save_script_output(&raw_input, "{\"ok\":true}").unwrap_err();
+    assert!(script_err.contains("symbolic link"), "{script_err}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+
+    let valid_raw = root.join("clean.txt");
+    let saved = save_script_output(&valid_raw, "{\"ok\":true}").unwrap();
+    assert_eq!(saved, root.join("clean.json"));
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "{\"ok\":true}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_id_and_mcp_env_validators_reject_injection_payloads() {
+    assert!(validate_session_id("sess-0123abcdef").is_ok());
+    for invalid in [
+        "",
+        "sess\n__chrome_devtools_daemon__:stop force",
+        "sess id",
+        "sess_1",
+        "../sess",
+    ] {
+        assert!(
+            validate_session_id(invalid).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+    assert!(parse_session_arg("session=sess-1\nstop").is_err());
+    assert!(parse_session_arg("session=sess_bad").is_err());
+
+    assert_eq!(validate_mcp_max_old_space_mb(None).unwrap(), 2048);
+    assert_eq!(validate_mcp_max_old_space_mb(Some("4096")).unwrap(), 4096);
+    for invalid in ["", "0", "-1", "2048 --inspect=0.0.0.0:9229", "abc"] {
+        assert!(
+            validate_mcp_max_old_space_mb(Some(invalid)).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+
+    assert_eq!(validate_mcp_version(None).unwrap(), DEFAULT_MCP_VERSION);
+    assert_eq!(
+        validate_mcp_version(Some("1.17.0-rc.1")).unwrap(),
+        "1.17.0-rc.1"
+    );
+    for invalid in ["", "1.17.0; rm -rf /", "1.17.0 --evil", "1/2"] {
+        assert!(
+            validate_mcp_version(Some(invalid)).is_err(),
+            "accepted {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn unix_stream_disconnect_and_peer_uid_checks_behave_accurately() {
+    use std::os::unix::net::UnixStream;
+    let (left, right) = UnixStream::pair().unwrap();
+    assert!(!client_disconnected(&left).unwrap());
+    let uid = peer_uid_from_stream(&left).unwrap();
+    assert_eq!(uid, current_euid());
+    assert!(check_peer_uid(uid, current_euid()).is_ok());
+    assert!(check_peer_uid(uid.wrapping_add(1), current_euid()).is_err());
+    drop(right);
+    assert!(client_disconnected(&left).unwrap());
+}

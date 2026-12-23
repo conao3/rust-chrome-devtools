@@ -377,7 +377,32 @@ pub(crate) fn goto(
     }
 }
 
-fn allowed_output_path(path: &Path, tool: &str) -> Result<PathBuf, String> {
+fn reject_non_regular_output_target(path: &Path, tool: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "{tool} filePath must not be a symbolic link: {}",
+                    path.display()
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(format!(
+                    "{tool} filePath must be a regular file: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "failed to inspect {tool} filePath {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+pub(crate) fn allowed_output_path(path: &Path, tool: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("{tool} filePath must be absolute"));
     }
@@ -404,7 +429,39 @@ fn allowed_output_path(path: &Path, tool: &str) -> Result<PathBuf, String> {
             "{tool} filePath must be under HOME or the OS temp directory"
         ));
     }
-    Ok(parent.join(file_name))
+    let candidate = parent.join(file_name);
+    reject_non_regular_output_target(&candidate, tool)?;
+    Ok(candidate)
+}
+
+fn write_output_file_atomically(output: &Path, bytes: &[u8], tool: &str) -> Result<(), String> {
+    static TEMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = output
+        .parent()
+        .ok_or_else(|| format!("{tool} filePath has no parent"))?;
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("output");
+    let nonce = TEMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|error| format!("failed to create {}: {error}", temp_path.display()))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to write {}: {error}", temp_path.display()))?;
+        drop(file);
+        reject_non_regular_output_target(output, tool)?;
+        fs::rename(&temp_path, output)
+            .map_err(|error| format!("failed to write {}: {error}", output.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 /// Validates a path to upload. Restricts it to the same scope as the MCP roots ($HOME and the OS
@@ -577,8 +634,7 @@ pub(crate) fn screenshot_quiet(
     let bytes = BASE64_STANDARD
         .decode(encoded)
         .map_err(|error| format!("invalid screenshot base64: {error}"))?;
-    fs::write(&output, bytes)
-        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+    write_output_file_atomically(&output, &bytes, "screenshot_quiet")?;
     Ok(output)
 }
 
@@ -615,8 +671,7 @@ pub(crate) fn print_pdf_quiet(
     let bytes = BASE64_STANDARD
         .decode(encoded)
         .map_err(|error| format!("invalid PDF base64: {error}"))?;
-    fs::write(&output, bytes)
-        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+    write_output_file_atomically(&output, &bytes, "print_pdf_quiet")?;
     Ok(output)
 }
 
@@ -992,6 +1047,16 @@ pub(crate) fn dispatch_key(
     Ok(())
 }
 
+fn validate_input_files(files: &[String]) -> Result<Vec<String>, String> {
+    files
+        .iter()
+        .map(|path| {
+            allowed_input_path(Path::new(path))
+                .map(|resolved| resolved.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 pub(crate) fn set_file_input_files(
     port: u16,
     target_id: &str,
@@ -1000,13 +1065,14 @@ pub(crate) fn set_file_input_files(
     if files.is_empty() {
         return Err("upload_file fallback requires at least one file".to_string());
     }
+    let validated = validate_input_files(files)?;
     let mut client = connect_page_client(port, target_id)?;
     let object_id = first_file_input_object_id(&mut client)?;
     let outcome = client.call(serde_json::json!({
         "method": "DOM.setFileInputFiles",
         "params": {
             "objectId": object_id,
-            "files": files
+            "files": validated
         }
     }));
     release_object(&mut client, &object_id);
@@ -1026,10 +1092,11 @@ pub(crate) fn set_file_input(
     if files.is_empty() {
         return Err("set_file_input requires at least one file".to_string());
     }
+    let validated = validate_input_files(files)?;
     let mut client = connect_page_client(port, target_id)?;
     let located = frame::locate(&mut client, selector)?;
     let outcome = if frame::is_file_input(&mut client, &located)? {
-        frame::set_files(&mut client, &located, files)
+        frame::set_files(&mut client, &located, &validated)
     } else {
         Err(frame::not_file_input(&mut client, &located, selector))
     };
@@ -1879,8 +1946,14 @@ fn wait_navigation_loaded(
 /// Writes `evaluate_script` output to `path` with its extension replaced by `.json`, as
 /// chrome-devtools-mcp does; the path must be under HOME or the OS temp directory.
 pub(crate) fn save_script_output(path: &Path, text: &str) -> Result<PathBuf, String> {
-    let output = allowed_output_path(path, "evaluate_script")?.with_extension("json");
-    fs::write(&output, text)
-        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+    if !path.is_absolute() {
+        return Err("evaluate_script filePath must be absolute".to_string());
+    }
+    if path.file_name().is_none() {
+        return Err("evaluate_script filePath has no file name".to_string());
+    }
+    let target = path.with_extension("json");
+    let output = allowed_output_path(&target, "evaluate_script")?;
+    write_output_file_atomically(&output, text.as_bytes(), "evaluate_script")?;
     Ok(output)
 }

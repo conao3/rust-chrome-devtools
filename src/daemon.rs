@@ -4,7 +4,6 @@ use crate::lock::*;
 use crate::router::*;
 use std::env;
 use std::fs;
-use std::fs::OpenOptions;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
@@ -37,6 +36,14 @@ pub(crate) const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn daemon_dir() -> Result<PathBuf, String> {
     Ok(cache_dir()?.join("daemons"))
+}
+
+pub(crate) fn ensure_daemon_dir() -> Result<PathBuf, String> {
+    let root = cache_dir()?;
+    ensure_private_dir(&root)?;
+    let dir = root.join("daemons");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
 }
 
 pub(crate) fn daemon_socket_path(profile: &Profile) -> Result<PathBuf, String> {
@@ -72,7 +79,8 @@ pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<(), String>)
         Ok(()) => format!("ts={now} exit=ok reason=stop\n"),
         Err(reason) => format!("ts={now} exit=error reason={}\n", reason.replace('\n', " ")),
     };
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+    let _ = ensure_daemon_dir();
+    if let Ok(mut file) = open_private_append(&path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -86,7 +94,8 @@ pub(crate) fn record_daemon_respawn(profile: &Profile, reason: &str) {
         "ts={now} event=respawn reason={}\n",
         reason.replace('\n', " ")
     );
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+    let _ = ensure_daemon_dir();
+    if let Ok(mut file) = open_private_append(&path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -117,9 +126,9 @@ pub(crate) fn parse_runtime_port(raw: &str) -> Option<u16> {
 }
 
 pub(crate) fn write_runtime_port(profile: &Profile, port: u16) -> Result<(), String> {
+    let _ = ensure_daemon_dir()?;
     let path = daemon_port_path(profile)?;
-    fs::write(&path, port.to_string())
-        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    write_private_file_atomically(&path, port.to_string().as_bytes())
 }
 
 pub(crate) fn current_port(profile: &Profile) -> Option<u16> {
@@ -144,18 +153,12 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         resolve_launch_target(profile, default_display_mode_for(profile)?)?;
     }
 
-    let dir = daemon_dir()?;
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    let _ = ensure_daemon_dir()?;
 
     let current_exe = env::current_exe()
         .map_err(|error| format!("failed to locate current executable: {error}"))?;
     let log_path = daemon_log_path(profile)?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|error| format!("failed to open {}: {error}", log_path.display()))?;
+    let log = open_private_append(&log_path)?;
     let log_for_stderr = log
         .try_clone()
         .map_err(|error| format!("failed to clone daemon log handle: {error}"))?;
@@ -211,9 +214,7 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
 }
 
 pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
-    let dir = daemon_dir()?;
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    let _ = ensure_daemon_dir()?;
     let socket_path = daemon_socket_path(profile)?;
     let pid_path = daemon_pid_path(profile)?;
     let _lock = acquire_profile_lock(profile)?;
@@ -245,11 +246,11 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         Arc::new((Mutex::new(SessionRegistry::default()), Condvar::new()));
     let router = RouterHandle::start(profile.clone(), mcp_runtime, Arc::clone(&sessions));
 
-    fs::write(&pid_path, format!("{}\n", std::process::id()))
-        .map_err(|error| format!("failed to write {}: {error}", pid_path.display()))?;
+    write_private_file_atomically(&pid_path, format!("{}\n", std::process::id()).as_bytes())?;
 
     let listener = UnixListener::bind(&socket_path)
         .map_err(|error| format!("failed to bind {}: {error}", socket_path.display()))?;
+    set_private_file_permissions(&socket_path)?;
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("failed to configure {}: {error}", socket_path.display()))?;
@@ -412,6 +413,7 @@ pub(crate) fn bind_session(
     session_id: &str,
     profile_name: &str,
 ) -> Result<(), String> {
+    crate::router::validate_session_id(session_id)?;
     let timeout = bind_timeout();
     let _ = stream.set_read_timeout(Some(timeout));
     let request = format!(
@@ -649,9 +651,7 @@ pub(crate) fn chrome_extra_args(raw: Option<&str>) -> Vec<String> {
 }
 
 fn open_chrome_log(profile: &Profile) -> Result<fs::File, String> {
-    let dir = daemon_dir()?;
-    fs::create_dir_all(&dir)
-        .map_err(|error| format!("failed to create {}: {error}", dir.display()))?;
+    let _ = ensure_daemon_dir()?;
     let path = chrome_log_path(profile)?;
     if path.exists() {
         let previous = path.with_extension("log.1");
@@ -663,11 +663,7 @@ fn open_chrome_log(profile: &Profile) -> Result<fs::File, String> {
             )
         })?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| format!("failed to open {}: {error}", path.display()))
+    open_private_append(&path)
 }
 
 pub(crate) fn systemd_scope_unit_name(profile_name: &str, role: &str, nonce: u128) -> String {
@@ -687,10 +683,8 @@ fn has_systemd_user_manager() -> bool {
 /// daemon directory, so it holds no caller directory open and writes any core dump there.
 pub(crate) fn own_scope_command(program: &Path, profile_name: &str, role: &str) -> Command {
     let mut command = own_scope_command_in_caller_dir(program, profile_name, role);
-    if let Ok(dir) = daemon_dir() {
-        if fs::create_dir_all(&dir).is_ok() {
-            command.current_dir(dir);
-        }
+    if let Ok(dir) = ensure_daemon_dir() {
+        command.current_dir(dir);
     }
     command
 }
@@ -779,6 +773,18 @@ pub(crate) fn ensure_chrome_with_display(
 pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<u16, String> {
     let port = pick_free_port()?;
     let user_data_dir = expand_home(&profile.user_data_dir)?;
+    if profile
+        .user_data_dir
+        .starts_with(PROFILE_USER_DATA_DIR_PREFIX)
+    {
+        if let Some(profiles_dir) = user_data_dir.parent() {
+            if let Some(config_root) = profiles_dir.parent() {
+                ensure_private_dir(config_root)?;
+            }
+            ensure_private_dir(profiles_dir)?;
+        }
+    }
+    ensure_private_dir(&user_data_dir)?;
     let log = open_chrome_log(profile)?;
     let log_for_stderr = log
         .try_clone()
@@ -890,7 +896,7 @@ pub(crate) fn log_tail(path: &Path, lines: usize) -> String {
 }
 
 pub(crate) fn exec_mcp(profile: &Profile) -> Result<(), String> {
-    let status = mcp_command(profile)
+    let status = mcp_command(profile)?
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -905,7 +911,7 @@ pub(crate) fn exec_mcp(profile: &Profile) -> Result<(), String> {
 }
 
 pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
-    let mut child = mcp_command(profile)
+    let mut child = mcp_command(profile)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -946,28 +952,51 @@ pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
 
 pub(crate) const DEFAULT_MCP_VERSION: &str = "1.17.0";
 
-pub(crate) fn daemon_mcp_command(profile: &Profile) -> Command {
-    let mut command = mcp_command(profile);
+pub(crate) fn validate_mcp_max_old_space_mb(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw else {
+        return Ok(2048);
+    };
+    raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
+        format!("invalid CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB {raw:?}; expected a positive integer")
+    })
+}
+
+pub(crate) fn validate_mcp_version(raw: Option<&str>) -> Result<String, String> {
+    let value = raw.unwrap_or(DEFAULT_MCP_VERSION);
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "invalid CHROME_DEVTOOLS_MCP_VERSION {value:?}; expected characters in [A-Za-z0-9._-]"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+pub(crate) fn daemon_mcp_command(profile: &Profile) -> Result<Command, String> {
+    let mut command = mcp_command(profile)?;
     command
         .arg("--pageIdRouting")
         .arg("--experimentalStructuredContent");
-    command
+    Ok(command)
 }
 
-pub(crate) fn mcp_command(profile: &Profile) -> Command {
+pub(crate) fn mcp_command(profile: &Profile) -> Result<Command, String> {
     let mut command = if let Ok(program) = env::var("CHROME_DEVTOOLS_MCP_COMMAND") {
         Command::new(program)
     } else {
-        let version = env::var("CHROME_DEVTOOLS_MCP_VERSION")
-            .unwrap_or_else(|_| DEFAULT_MCP_VERSION.to_string());
+        let raw_version = env::var("CHROME_DEVTOOLS_MCP_VERSION").ok();
+        let version = validate_mcp_version(raw_version.as_deref())?;
         let mut command = Command::new("npx");
         command
             .arg("-y")
             .arg(format!("chrome-devtools-mcp@{version}"));
         command
     };
-    let max_old_space_mb =
-        env::var("CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB").unwrap_or_else(|_| "2048".to_string());
+    let raw_max = env::var("CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB").ok();
+    let max_old_space_mb = validate_mcp_max_old_space_mb(raw_max.as_deref())?;
     let node_options = format!("--max-old-space-size={max_old_space_mb}");
     let merged = match env::var("NODE_OPTIONS") {
         Ok(existing) if !existing.is_empty() => format!("{existing} {node_options}"),
@@ -981,7 +1010,7 @@ pub(crate) fn mcp_command(profile: &Profile) -> Command {
         .arg(format!("http://127.0.0.1:{port}"))
         .arg("--no-usage-statistics")
         .arg("--no-performance-crux");
-    command
+    Ok(command)
 }
 
 pub(crate) fn terminate_child(child: &mut Child) {

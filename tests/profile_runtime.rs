@@ -457,3 +457,128 @@ fn production_profile_lock_round_trips_through_doctor_and_reclaims_after_sigkill
     );
     assert!(!lock_path.exists());
 }
+
+#[test]
+fn runtime_directories_and_files_enforce_private_permissions_under_zero_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Sandbox::new();
+    let exe = env!("CARGO_BIN_EXE_chrome-devtools");
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "umask 0000 && exec \"{exe}\" profile list-profiles"
+        ))
+        .env("HOME", &env.0)
+        .env("TMPDIR", &env.0)
+        .output()
+        .unwrap();
+    assert_success(&output);
+
+    for dir in [
+        env.0.join(".config/chrome-devtools"),
+        env.0.join(".config/chrome-devtools/profiles"),
+        env.0.join(".config/chrome-devtools/profiles/default"),
+    ] {
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "unexpected mode {mode:o} on {}", dir.display());
+    }
+    let config_mode = fs::symlink_metadata(env.0.join(".config/chrome-devtools/config.toml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(config_mode, 0o600, "unexpected config mode {config_mode:o}");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    write(&env.daemon_file("default.port"), &port.to_string());
+    let mut holder = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "umask 0000 && exec \"{exe}\" mcp forward-direct-requests --profile default"
+        ))
+        .env("HOME", &env.0)
+        .env("TMPDIR", &env.0)
+        .env("CHROME_DEVTOOLS_MCP_COMMAND", "true")
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let held = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock && start.elapsed() < TEST_TIMEOUT =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("holder did not connect: {error}"),
+        }
+    };
+    for dir in [
+        env.0.join(".cache/chrome-devtools"),
+        env.0.join(".cache/chrome-devtools/locks"),
+    ] {
+        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "unexpected mode {mode:o} on {}", dir.display());
+    }
+    for file in [
+        env.lock_file(),
+        env.lock_file().with_extension("lock.guard"),
+    ] {
+        let mode = fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "unexpected mode {mode:o} on {}",
+            file.display()
+        );
+    }
+    let _ = holder.kill();
+    let _ = holder.wait();
+    drop(held);
+}
+
+#[test]
+fn newline_injected_session_ids_are_rejected_with_parameter_exit_code() {
+    let env = Sandbox::new();
+    env.config(CONFIG);
+    let injected = "sess-1\n__chrome_devtools_daemon__:stop force";
+    for args in [
+        vec![
+            "session",
+            "close-session",
+            "--profile",
+            "default",
+            "--session-id",
+            injected,
+        ],
+        vec![
+            "mcp",
+            "forward-requests",
+            "--profile",
+            "default",
+            "--session-id",
+            injected,
+        ],
+        vec![
+            "mcp",
+            "run-batch",
+            "--profile",
+            "default",
+            "--session-id",
+            injected,
+            "--steps",
+            r#"[{"Type":"tool","Name":"take_snapshot"}]"#,
+        ],
+    ] {
+        let output = env.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(252),
+            "expected exit 252 for {args:?}, got {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

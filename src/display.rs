@@ -297,15 +297,12 @@ pub(crate) fn write_sellaite_runtime(
     profile: &Profile,
     runtime: &SellaiteRuntime,
 ) -> Result<(), String> {
+    let _ = crate::daemon::ensure_daemon_dir()?;
     let path = sellaite_runtime_path(profile)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, format!("{}\n", runtime.to_json()))
-        .map_err(|error| format!("failed to write {}: {error}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|error| format!("failed to rename {}: {error}", tmp.display()))
+    crate::config::write_private_file_atomically(
+        &path,
+        format!("{}\n", runtime.to_json()).as_bytes(),
+    )
 }
 
 pub(crate) fn read_sellaite_runtime(profile: &Profile) -> Option<SellaiteRuntime> {
@@ -434,13 +431,16 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
 unsafe extern "C" {
-    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(
+        signum: std::ffi::c_int,
+        handler: extern "C" fn(std::ffi::c_int),
+    ) -> *const std::ffi::c_void;
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
 }
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn request_terminate(_signal: i32) {
+extern "C" fn request_terminate(_signal: std::ffi::c_int) {
     TERMINATE.store(true, Ordering::SeqCst);
 }
 

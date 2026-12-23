@@ -50,14 +50,110 @@ pub(crate) fn load_config(create_if_missing: bool) -> Result<Config, String> {
     parse_config(&content).map_err(|error| format!("failed to parse {}: {error}", path.display()))
 }
 
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!(
+                "failed to set permissions on directory {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+            .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_private_file_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            format!(
+                "failed to set permissions on file {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+pub(crate) fn open_private_append(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+    set_private_file_permissions(path)?;
+    Ok(file)
+}
+
+pub(crate) fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static TEMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return Err(format!("path has no parent: {}", path.display()));
+    };
+    ensure_private_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("runtime");
+    let nonce = TEMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
+    let write_result = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .map_err(|error| format!("failed to create {}: {error}", temp_path.display()))?;
+        set_private_file_permissions(&temp_path)?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to write {}: {error}", temp_path.display()))?;
+        fs::rename(&temp_path, path)
+            .map_err(|error| format!("failed to write {}: {error}", path.display()))
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
 pub(crate) fn create_default_config(path: &Path) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err(format!("config path has no parent: {}", path.display()));
     };
 
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    fs::create_dir_all(expand_home(DEFAULT_PROFILE_USER_DATA_DIR)?)
+    ensure_private_dir(parent)?;
+    let default_profile_dir = expand_home(DEFAULT_PROFILE_USER_DATA_DIR)?;
+    if let Some(profiles_parent) = default_profile_dir.parent() {
+        ensure_private_dir(profiles_parent)?;
+    }
+    ensure_private_dir(&default_profile_dir)
         .map_err(|error| format!("failed to create default profile user data dir: {error}"))?;
     write_default_config_atomically(path, &default_config_content())
 }
@@ -75,10 +171,19 @@ pub(crate) fn write_default_config_atomically(path: &Path, content: &str) -> Res
     let temp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
