@@ -442,6 +442,16 @@ pub(crate) fn focus(client: &mut CdpClient, located: &Located) -> Result<bool, S
     Ok(focused.as_bool() == Some(true))
 }
 
+pub(crate) fn select_all(client: &mut CdpClient, located: &Located) -> Result<bool, String> {
+    let selected = call_on(
+        client,
+        &located.scope,
+        &located.object_id,
+        "function() { if (typeof this.setSelectionRange === 'function' && typeof this.value === 'string') { try { this.setSelectionRange(0, this.value.length); return true; } catch (_) {} } if (typeof this.select === 'function' && typeof this.value === 'string') { try { this.select(); return true; } catch (_) {} } if (this.isContentEditable) { const doc = this.ownerDocument; const sel = doc && doc.getSelection ? doc.getSelection() : null; if (sel) { const range = doc.createRange(); range.selectNodeContents(this); sel.removeAllRanges(); sel.addRange(range); return true; } } return false; }",
+    )?;
+    Ok(selected.as_bool() == Some(true))
+}
+
 pub(crate) fn is_file_input(client: &mut CdpClient, located: &Located) -> Result<bool, String> {
     let kind = call_on(
         client,

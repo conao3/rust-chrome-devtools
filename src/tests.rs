@@ -1751,3 +1751,414 @@ fn unix_stream_disconnect_and_peer_uid_checks_behave_accurately() {
     drop(right);
     assert!(client_disconnected(&left).unwrap());
 }
+
+fn build_server_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0f));
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn read_masked_client_ws_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+    use std::io::Read;
+    let mut head = [0_u8; 2];
+    stream.read_exact(&mut head).unwrap();
+    assert_ne!(head[1] & 0x80, 0, "client frame must be masked");
+    let opcode = head[0] & 0x0f;
+    let mut len = (head[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0_u8; 2];
+        stream.read_exact(&mut ext).unwrap();
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0_u8; 8];
+        stream.read_exact(&mut ext).unwrap();
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0_u8; 4];
+    stream.read_exact(&mut mask).unwrap();
+    let mut payload = vec![0_u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    for (idx, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[idx % 4];
+    }
+    (opcode, payload)
+}
+
+fn read_http_headers(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 256];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut chunk).unwrap();
+        assert!(n > 0, "unexpected EOF reading handshake");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8(buf).unwrap()
+}
+
+#[test]
+fn parse_cdp_value_accepts_deep_dom_and_rejects_excessive_nesting() {
+    let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+    assert!(parse_cdp_value(&deep, "deep JSON").is_ok());
+
+    let brackets_in_string = format!(r#"{{"s":"{}"}}"#, "[".repeat(10_000));
+    assert!(parse_cdp_value(&brackets_in_string, "string brackets").is_ok());
+
+    let too_deep = format!("{}0{}", "[".repeat(10_000), "]".repeat(10_000));
+    let err = parse_cdp_value(&too_deep, "pathological JSON").unwrap_err();
+    assert!(err.contains("nesting depth exceeds"), "{err}");
+}
+
+#[test]
+fn read_bounded_line_and_cdp_size_guards_reject_oversized_inputs() {
+    let mut ok_reader = std::io::Cursor::new(b"hello\nworld\n".to_vec());
+    let mut out = String::new();
+    assert_eq!(
+        read_bounded_line(&mut ok_reader, &mut out, 6, "test").unwrap(),
+        6
+    );
+    assert_eq!(out, "hello\n");
+
+    let mut unbounded = std::io::Cursor::new(vec![b'a'; 128]);
+    let mut out = String::new();
+    let err = read_bounded_line(&mut unbounded, &mut out, 32, "client line").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("exceeds maximum line length"));
+
+    // Oversized HTTP Content-Length is rejected before allocating.
+    let http_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_server = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = http_listener.accept().unwrap();
+        let _ = read_http_headers(&mut stream);
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n",
+        );
+    });
+    let http_err = http_request(http_port, "GET", "/json").unwrap_err();
+    assert!(
+        http_err.contains("DevTools HTTP body exceeds"),
+        "{http_err}"
+    );
+    http_server.join().unwrap();
+
+    // Oversized WebSocket 64-bit length header (u64::MAX) is rejected immediately.
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let ws_server = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = ws_listener.accept().unwrap();
+        let _ = read_http_headers(&mut stream);
+        let mut response =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                .to_vec();
+        response.push(0x81);
+        response.push(127);
+        response.extend_from_slice(&u64::MAX.to_be_bytes());
+        stream.write_all(&response).unwrap();
+    });
+    let mut client = CdpClient::connect(ws_port, "/devtools/page/1").unwrap();
+    let ws_err = client.read_text_deadline().unwrap_err();
+    assert!(ws_err.contains("CDP WebSocket frame exceeds"), "{ws_err}");
+    ws_server.join().unwrap();
+}
+
+#[test]
+fn cdp_websocket_preserves_handshake_overread_handles_fragments_ping_and_midframe_timeouts() {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let req_headers = read_http_headers(&mut stream);
+        assert!(
+            !req_headers.contains("dGhlIHNhbXBsZSBub25jZQ=="),
+            "must not use static RFC sample key: {req_headers}"
+        );
+
+        // 1. Send 101 handshake AND an immediate event frame in the exact same write_all.
+        let mut first_packet =
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\n\r\n"
+                .to_vec();
+        first_packet.extend_from_slice(&build_server_ws_frame(
+            true,
+            0x1,
+            br#"{"method":"Page.domContentEventFired"}"#,
+        ));
+        stream.write_all(&first_packet).unwrap();
+
+        // 2. Read client's CDP request (id=1) and send fragmented response interleaved with Ping and Pong.
+        let (opcode, req_bytes) = read_masked_client_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        let req: serde_json::Value =
+            serde_json::from_str(&String::from_utf8(req_bytes).unwrap()).unwrap();
+        assert_eq!(req["id"], 1);
+
+        let full_reply = br#"{"id":1,"result":{"fragmented":"ok"}}"#;
+        let split = full_reply.len() / 2;
+        stream
+            .write_all(&build_server_ws_frame(false, 0x1, &full_reply[..split]))
+            .unwrap();
+        // Interleaved Ping frame while fragmented message is in flight.
+        stream
+            .write_all(&build_server_ws_frame(true, 0x9, b"ping-token"))
+            .unwrap();
+        let (pong_opcode, pong_payload) = read_masked_client_ws_frame(&mut stream);
+        assert_eq!(pong_opcode, 0xA);
+        assert_eq!(pong_payload, b"ping-token");
+        // Interleaved Pong frame (must be ignored).
+        stream
+            .write_all(&build_server_ws_frame(true, 0xA, b"unsolicited"))
+            .unwrap();
+        // Final continuation frame.
+        stream
+            .write_all(&build_server_ws_frame(true, 0x0, &full_reply[split..]))
+            .unwrap();
+
+        // 3. Send a frame split across a pause longer than the client's 80ms poll read timeout.
+        let delayed = build_server_ws_frame(true, 0x1, br#"{"method":"Page.loadEventFired"}"#);
+        stream.write_all(&delayed[..4]).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(160));
+        stream.write_all(&delayed[4..]).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut client = CdpClient::connect(port, "/devtools/page/1").unwrap();
+    // Over-read frame attached to 101 handshake arrives intact.
+    assert_eq!(
+        client.read_text_deadline().unwrap().as_deref(),
+        Some(r#"{"method":"Page.domContentEventFired"}"#)
+    );
+    // Fragmented response with interleaved Ping/Pong succeeds.
+    let reply = client
+        .call(serde_json::json!({"method": "Runtime.enable"}))
+        .unwrap();
+    assert_eq!(reply["result"]["fragmented"], "ok");
+
+    // Partial frame paused across a read timeout stays buffered and completes cleanly.
+    client.set_read_timeout(Duration::from_millis(80)).unwrap();
+    assert_eq!(client.read_text_deadline().unwrap(), None);
+    let completed = client.read_text_deadline().unwrap().unwrap();
+    assert_eq!(completed, r#"{"method":"Page.loadEventFired"}"#);
+
+    server.join().unwrap();
+}
+
+#[test]
+fn cdp_call_enforces_overall_deadline_under_steady_event_flood_and_checks_upgrade_header() {
+    use std::io::Write;
+    let bad_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bad_port = bad_listener.local_addr().unwrap().port();
+    let bad_server = std::thread::spawn(move || {
+        let (mut stream, _) = bad_listener.accept().unwrap();
+        let _ = read_http_headers(&mut stream);
+        let _ =
+            stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n");
+    });
+    let err = match CdpClient::connect(bad_port, "/devtools/page/1") {
+        Ok(_) => panic!("expected missing Upgrade header to fail"),
+        Err(error) => error,
+    };
+    assert!(err.contains("missing Upgrade: websocket"), "{err}");
+    bad_server.join().unwrap();
+
+    let flood_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let flood_port = flood_listener.local_addr().unwrap().port();
+    let flood_server = std::thread::spawn(move || {
+        let (mut stream, _) = flood_listener.accept().unwrap();
+        let _ = read_http_headers(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+        let _ = read_masked_client_ws_frame(&mut stream);
+        let event = build_server_ws_frame(true, 0x1, br#"{"method":"Network.dataReceived"}"#);
+        for _ in 0..30 {
+            if stream.write_all(&event).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let mut client = CdpClient::connect(flood_port, "/devtools/page/1").unwrap();
+    client.set_read_timeout(Duration::from_millis(150)).unwrap();
+    let started = std::time::Instant::now();
+    let call_err = client
+        .call(serde_json::json!({"method": "Page.enable"}))
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "elapsed: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        call_err.starts_with("failed to read CDP WebSocket frame:"),
+        "{call_err}"
+    );
+    flood_server.join().unwrap();
+
+    // Verify random masks and keys are non-constant.
+    let masks: std::collections::HashSet<[u8; 4]> = (0..8)
+        .map(|_| {
+            let encoded = encode_ws_client_frame(0x81, b"hi");
+            [encoded[2], encoded[3], encoded[4], encoded[5]]
+        })
+        .collect();
+    assert!(masks.len() > 1, "expected randomized masks, got {masks:?}");
+    assert_ne!(generate_ws_key(), generate_ws_key());
+}
+
+#[test]
+fn wrap_boolean_expression_and_click_text_guard_handle_comments_and_dom_shifts() {
+    let wrapped_comment = wrap_boolean_expression("window.__ready // trailing line comment");
+    assert_eq!(
+        wrapped_comment,
+        "!!(\nwindow.__ready // trailing line comment\n)"
+    );
+    let wrapped_semi = wrap_boolean_expression("window.__ready;  \n");
+    assert_eq!(wrapped_semi, "!!(\nwindow.__ready\n)");
+
+    assert_eq!(select_all_modifiers_for_os("macos"), 4);
+    assert_eq!(select_all_modifiers_for_os("linux"), 2);
+
+    // Verify click_text TOCTOU guard rejects mutated labels and newly disabled elements.
+    let ok_point =
+        serde_json::json!({"x": 12.0, "y": 34.0, "label": "  Submit  Order ", "disabled": false});
+    assert_eq!(
+        verify_clicked_candidate(0, "Submit Order", &ok_point).unwrap(),
+        (12.0, 34.0)
+    );
+
+    let shifted_point =
+        serde_json::json!({"x": 12.0, "y": 34.0, "label": "Delete Account", "disabled": false});
+    let shift_err = verify_clicked_candidate(0, "Submit Order", &shifted_point).unwrap_err();
+    assert!(
+        shift_err.contains("changed from \"Submit Order\" to \"Delete Account\""),
+        "{shift_err}"
+    );
+
+    let disabled_point =
+        serde_json::json!({"x": 12.0, "y": 34.0, "label": "Submit Order", "disabled": true});
+    let dis_err = verify_clicked_candidate(0, "Submit Order", &disabled_point).unwrap_err();
+    assert!(dis_err.contains("became disabled"), "{dis_err}");
+
+    // End-to-end wait_for_js with `// comment` and click_text DOM mutation over local fake CDP.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let clicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clicked_server = std::sync::Arc::clone(&clicked);
+    let server = std::thread::spawn(move || {
+        use std::io::Write;
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_headers(&mut stream);
+            if req.starts_with("GET /json ") {
+                let body = format!(
+                    r#"[{{"id":"T1","type":"page","url":"https://example.com","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/T1"}}]"#
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            } else if req.contains("Upgrade: websocket") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut eval_step = 0usize;
+                while let Ok(mut head) = {
+                    use std::io::Read;
+                    let mut h = [0_u8; 2];
+                    stream.read_exact(&mut h).map(|_| h)
+                } {
+                    use std::io::Read;
+                    let mut len = (head[1] & 0x7f) as usize;
+                    if len == 126 {
+                        let mut ext = [0_u8; 2];
+                        stream.read_exact(&mut ext).unwrap();
+                        len = u16::from_be_bytes(ext) as usize;
+                    } else if len == 127 {
+                        let mut ext = [0_u8; 8];
+                        stream.read_exact(&mut ext).unwrap();
+                        len = u64::from_be_bytes(ext) as usize;
+                    }
+                    let mut mask = [0_u8; 4];
+                    stream.read_exact(&mut mask).unwrap();
+                    let mut payload = vec![0_u8; len];
+                    stream.read_exact(&mut payload).unwrap();
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                    let _ = &mut head;
+                    let msg: serde_json::Value =
+                        serde_json::from_str(&String::from_utf8(payload).unwrap()).unwrap();
+                    let id = msg["id"].as_i64().unwrap();
+                    let method = msg["method"].as_str().unwrap_or("");
+                    if method == "Input.dispatchMouseEvent" {
+                        clicked_server.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let expr = msg["params"]["expression"].as_str().unwrap_or("");
+                    let value = if expr.contains("// comment") {
+                        assert!(
+                            expr.contains("!!(\nwindow.__ready // comment\n)"),
+                            "unexpected wrapped expr: {expr}"
+                        );
+                        serde_json::json!(true)
+                    } else if eval_step == 0 {
+                        eval_step += 1;
+                        serde_json::json!([{"tag": "button", "type": "", "label": "Save", "href": "", "disabled": false}])
+                    } else {
+                        serde_json::json!({"x": 20.0, "y": 20.0, "label": "Cancel", "disabled": false})
+                    };
+                    let resp = serde_json::json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": value } }
+                    });
+                    stream
+                        .write_all(&build_server_ws_frame(
+                            true,
+                            0x1,
+                            resp.to_string().as_bytes(),
+                        ))
+                        .unwrap();
+                }
+            }
+        }
+    });
+
+    wait_for_js(
+        port,
+        "T1",
+        "window.__ready // comment",
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+
+    let click_err = click_text(port, "T1", "Save", true, None).unwrap_err();
+    assert!(
+        click_err.contains("changed from \"Save\" to \"Cancel\""),
+        "{click_err}"
+    );
+    assert!(
+        !clicked.load(std::sync::atomic::Ordering::SeqCst),
+        "must not dispatch mouse click when target element changed"
+    );
+    server.join().unwrap();
+}

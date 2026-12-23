@@ -387,9 +387,13 @@ pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> crate::error::
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = daemon_reader
-            .read_line(&mut line)
-            .map_err(|error| format!("failed to read daemon response: {error}"))?;
+        let bytes = crate::router::read_bounded_line(
+            &mut daemon_reader,
+            &mut line,
+            crate::router::MAX_MCP_LINE_BYTES,
+            "daemon response",
+        )
+        .map_err(|error| format!("failed to read daemon response: {error}"))?;
         if bytes == 0 {
             break;
         }
@@ -425,7 +429,13 @@ pub(crate) fn bind_session(
         .and_then(|_| stream.flush())
         .map_err(|error| format!("failed to send bind request: {error}"))?;
     let mut response = String::new();
-    let bytes = reader.read_line(&mut response).map_err(|error| {
+    let bytes = crate::router::read_bounded_line(
+        reader,
+        &mut response,
+        crate::router::MAX_DAEMON_CLIENT_LINE_BYTES,
+        "bind response",
+    )
+    .map_err(|error| {
         if is_timeout_error(&error) {
             format!(
                 "{DAEMON_BUSY_PREFIX}: bind not acknowledged within {}s; retry shortly (raise CHROME_DEVTOOLS_BIND_TIMEOUT_SECS to wait longer)",
@@ -609,7 +619,13 @@ pub(crate) fn send_daemon_request(profile: &Profile, request: &str) -> Result<St
         .and_then(|_| stream.shutdown(Shutdown::Write))
         .map_err(|error| format!("failed to send daemon request: {error}"))?;
     let mut response = String::new();
-    match stream.read_to_string(&mut response) {
+    let max_bytes = crate::router::MAX_DAEMON_CLIENT_LINE_BYTES;
+    match std::io::Read::take(&mut stream, (max_bytes as u64).saturating_add(1))
+        .read_to_string(&mut response)
+    {
+        Ok(bytes) if bytes > max_bytes => Err(format!(
+            "failed to read daemon response: response exceeds maximum size of {max_bytes} bytes"
+        )),
         Ok(_) => Ok(response),
         Err(error) if is_timeout_error(&error) => Err(format!(
             "{DAEMON_BUSY_PREFIX}: no response within {}s; another client is likely using the daemon, retry shortly (raise CHROME_DEVTOOLS_CONTROL_TIMEOUT_SECS to wait longer)",

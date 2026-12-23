@@ -3481,6 +3481,26 @@ fn wait_forward_response(
     }
 }
 
+pub(crate) const MAX_DAEMON_CLIENT_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+    what: &str,
+) -> std::io::Result<usize> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let bytes = std::io::Read::take(&mut *reader, limit).read_line(out)?;
+    if bytes > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{what} exceeds maximum line length of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn handle_daemon_client(
     mut stream: UnixStream,
     router: RouterHandle,
@@ -3496,7 +3516,13 @@ pub(crate) fn handle_daemon_client(
 
     loop {
         line.clear();
-        let bytes = client_reader.read_line(&mut line).map_err(|error| {
+        let bytes = read_bounded_line(
+            &mut client_reader,
+            &mut line,
+            MAX_DAEMON_CLIENT_LINE_BYTES,
+            "daemon client request",
+        )
+        .map_err(|error| {
             DaemonError::Client(format!("failed to read daemon client request: {error}"))
         })?;
         if bytes == 0 {
@@ -3902,8 +3928,7 @@ pub(crate) fn read_response(
 ) -> Result<String, String> {
     loop {
         let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
+        let bytes = read_bounded_line(reader, &mut line, MAX_MCP_LINE_BYTES, "MCP response")
             .map_err(|error| format!("failed to read MCP response: {error}"))?;
         if bytes == 0 {
             return Err("chrome-devtools-mcp closed stdout before responding".to_string());

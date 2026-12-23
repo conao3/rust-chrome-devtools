@@ -10,8 +10,9 @@
 //! session's tool never counts against a request.
 
 use crate::router::{
-    extract_jsonrpc_id, extract_jsonrpc_id_value, json_has_method, json_method_starts_with,
-    rewrite_jsonrpc_id, roots_list_response, write_json_line,
+    MAX_MCP_LINE_BYTES, extract_jsonrpc_id, extract_jsonrpc_id_value, json_has_method,
+    json_method_starts_with, read_bounded_line, rewrite_jsonrpc_id, roots_list_response,
+    write_json_line,
 };
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -235,7 +236,7 @@ impl McpConnection {
         let mut buffer = String::new();
         loop {
             buffer.clear();
-            match reader.read_line(&mut buffer) {
+            match read_bounded_line(&mut *reader, &mut buffer, MAX_MCP_LINE_BYTES, "MCP output") {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(error) => {
