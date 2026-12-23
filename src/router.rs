@@ -3943,9 +3943,9 @@ pub(crate) fn handle_control_command(
                 if count > 0 {
                     write_control_line(
                         stream,
-                        &format!(
-                            "error={count} active session(s); other agents may be using this daemon, pass --force to stop anyway"
-                        ),
+                        &format_control_error_line(&format!(
+                            "{count} active session(s); other agents may be using this daemon, pass --force to stop anyway"
+                        )),
                     )?;
                     return Ok(ControlOutcome::CloseConnection);
                 }
@@ -3958,7 +3958,10 @@ pub(crate) fn handle_control_command(
             // session, so the respawn does not drop the new session on its first request.
             if !current_port(profile).is_some_and(is_devtools_ready) {
                 if let Err(error) = router.ensure_ready() {
-                    write_control_line(stream, &format!("error=Chrome is unavailable: {error}"))?;
+                    write_control_line(
+                        stream,
+                        &format_control_error_line(&format!("Chrome is unavailable: {error}")),
+                    )?;
                     return Ok(ControlOutcome::CloseConnection);
                 }
             }
@@ -3969,7 +3972,7 @@ pub(crate) fn handle_control_command(
         "ensure_chrome" => {
             match router.ensure_ready() {
                 Ok(port) => write_control_line(stream, &format!("chrome=ready port={port}"))?,
-                Err(error) => write_control_line(stream, &format!("error={error}"))?,
+                Err(error) => write_control_line(stream, &format_control_error_line(&error))?,
             }
             Ok(ControlOutcome::CloseConnection)
         }
@@ -3994,7 +3997,7 @@ pub(crate) fn handle_control_command(
                         wait_close_pages(pending)?;
                     }
                 }
-                Err(message) => write_control_line(stream, &format!("error={message}"))?,
+                Err(message) => write_control_line(stream, &format_control_error_line(&message))?,
             }
             Ok(ControlOutcome::CloseConnection)
         }
@@ -4017,7 +4020,7 @@ pub(crate) fn handle_control_command(
             let result = lock_sessions(sessions)?.set_page(&id, page_id, false, None);
             match result {
                 Ok(()) => write_control_line(stream, &format!("session={id} page={page_id}"))?,
-                Err(message) => write_control_line(stream, &format!("error={message}"))?,
+                Err(message) => write_control_line(stream, &format_control_error_line(&message))?,
             }
             Ok(ControlOutcome::CloseConnection)
         }
@@ -4031,13 +4034,16 @@ pub(crate) fn handle_control_command(
                     Ok(ControlOutcome::Continue)
                 }
                 Err(message) => {
-                    write_control_line(stream, &format!("error={message}"))?;
+                    write_control_line(stream, &format_control_error_line(&message))?;
                     Ok(ControlOutcome::CloseConnection)
                 }
             }
         }
         other => {
-            write_control_line(stream, &format!("error=unknown command: {other}"))?;
+            write_control_line(
+                stream,
+                &format_control_error_line(&format!("unknown command: {other}")),
+            )?;
             Ok(ControlOutcome::CloseConnection)
         }
     }
@@ -4071,13 +4077,85 @@ pub(crate) fn write_control_line(stream: &mut UnixStream, body: &str) -> Result<
         .map_err(|error| DaemonError::Client(format!("failed to write daemon response: {error}")))
 }
 
+pub(crate) fn encode_control_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut buf = [0_u8; 4];
+    for ch in value.chars() {
+        if ch == '%' || ch == '=' || ch.is_whitespace() || ch.is_control() {
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn decode_control_field(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[index + 1] as char).to_digit(16),
+                (bytes[index + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+pub(crate) fn encode_control_error(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut buf = [0_u8; 4];
+    for ch in message.chars() {
+        if ch == '%' || ch == '\n' || ch == '\r' || ch.is_control() {
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn format_control_error_line(message: &str) -> String {
+    format!("error={}", encode_control_error(message))
+}
+
+pub(crate) fn decode_control_error(line: &str) -> Option<String> {
+    let encoded = line.strip_prefix("error=")?;
+    Some(decode_control_field(encoded))
+}
+
 pub(crate) fn format_session_line(state: &SessionState) -> String {
     let page = state
         .page_id
         .map(|page_id| page_id.to_string())
         .unwrap_or_default();
-    let page_url = state.page_url.as_deref().unwrap_or("");
-    let target_id = state.target_id.as_deref().unwrap_or("");
+    let page_url = state
+        .page_url
+        .as_deref()
+        .map(encode_control_field)
+        .unwrap_or_default();
+    let target_id = state
+        .target_id
+        .as_deref()
+        .map(encode_control_field)
+        .unwrap_or_default();
     format!(
         "session={} created={} last_used={} owned={} owner_pid={} page={} page_created_by_daemon={} page_url={} target_id={} snapshot_epoch={}",
         state.id,

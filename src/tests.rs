@@ -2608,3 +2608,65 @@ fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn control_protocol_escapes_multiline_errors_and_spoofed_session_fields() {
+    use crate::cli::session_value;
+    use crate::router::{
+        SessionState, decode_control_error, format_control_error_line, format_session_line,
+    };
+    use std::time::SystemTime;
+
+    // 20-line Chrome startup failure log survives single-line control framing intact.
+    let chrome_log = (1..=20)
+        .map(|idx| format!("chrome log line {idx}: pct=50%\t[err]"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let multiline_err = format!(
+        "Chrome is unavailable: Chrome exited with status 1; Chrome log /tmp/default.chrome.log:\n{chrome_log}"
+    );
+    let wire = format_control_error_line(&multiline_err);
+    assert!(
+        !wire.contains('\n'),
+        "wire line must be single-line: {wire}"
+    );
+    assert!(
+        !wire.contains('\r'),
+        "wire line must not contain CR: {wire}"
+    );
+    assert_eq!(
+        decode_control_error(&wire).as_deref(),
+        Some(multiline_err.as_str())
+    );
+
+    // Session line with newlines, percent signs, spaces, and spoofed key=value tokens in page_url
+    // and target_id round-trips through session_value without splitting lines or overwriting fields.
+    let now = SystemTime::now();
+    let hostile_url = "data:text/html,<h1>Hi%20there</h1>\nowned=false page=999 snapshot_epoch=77";
+    let hostile_target = "TARGET_1\r\nowner_pid=12345%25";
+    let state = SessionState {
+        id: "sess-escape".to_string(),
+        created_at: now,
+        last_used_at: now,
+        owned: true,
+        owner_pid: Some(4242),
+        owned_since: Some(now),
+        page_id: Some(7),
+        page_created_by_daemon: true,
+        page_url: Some(hostile_url.to_string()),
+        target_id: Some(hostile_target.to_string()),
+        dialog_watcher: None,
+        snapshot_epoch: 5,
+        uid_bindings: std::collections::HashMap::new(),
+    };
+    let line = format_session_line(&state);
+    assert_eq!(line.lines().count(), 1, "session line split: {line}");
+    let parsed = session_value(&line);
+    assert_eq!(parsed["SessionId"], "sess-escape");
+    assert_eq!(parsed["Owned"], true);
+    assert_eq!(parsed["OwnerPid"], 4242);
+    assert_eq!(parsed["Page"], 7);
+    assert_eq!(parsed["SnapshotEpoch"], 5);
+    assert_eq!(parsed["PageUrl"], hostile_url);
+    assert_eq!(parsed["TargetId"], hostile_target);
+}

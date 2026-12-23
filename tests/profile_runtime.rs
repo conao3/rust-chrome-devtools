@@ -582,3 +582,72 @@ fn newline_injected_session_ids_are_rejected_with_parameter_exit_code() {
         );
     }
 }
+
+#[test]
+fn run_batch_failure_honors_output_format_and_reports_unwritable_output_file() {
+    let env = Sandbox::new();
+    env.config(CONFIG);
+
+    // 1. --output text on failed run-batch formats via OutputFormat::Text rather than pretty JSON.
+    let text_out = env.run(&[
+        "--output",
+        "text",
+        "mcp",
+        "run-batch",
+        "--profile",
+        "default",
+        "--session-id",
+        "sess-1",
+        "--steps",
+        r#"[{"Type":"tool","Name":"list_pages"}]"#,
+    ]);
+    assert!(!text_out.status.success());
+    let stdout_text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        !stdout_text.trim_start().starts_with('{'),
+        "expected text output instead of JSON, got: {stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("failed to start Chrome") || stdout_text.contains("failed to start"),
+        "expected error message in text stdout, got: {stdout_text}"
+    );
+
+    // 2. --output table on failed run-batch renders closed table blocks.
+    let table_out = env.run(&[
+        "--output",
+        "table",
+        "mcp",
+        "run-batch",
+        "--profile",
+        "default",
+        "--session-id",
+        "sess-1",
+        "--steps",
+        r#"[{"Type":"tool","Name":"list_pages"}]"#,
+    ]);
+    assert!(!table_out.status.success());
+    let stdout_table = String::from_utf8_lossy(&table_out.stdout);
+    assert!(stdout_table.contains("RunBatch"), "{stdout_table}");
+    assert!(stdout_table.contains("+"), "{stdout_table}");
+
+    // 3. Unwritable --output-file on failed run-batch reports the write failure on stderr.
+    let unwritable = env.0.join("missing-parent-dir").join("batch-out.json");
+    let file_out = env.run(&[
+        "mcp",
+        "run-batch",
+        "--profile",
+        "default",
+        "--session-id",
+        "sess-1",
+        "--output-file",
+        unwritable.to_str().unwrap(),
+        "--steps",
+        r#"[{"Type":"tool","Name":"list_pages"}]"#,
+    ]);
+    assert!(!file_out.status.success());
+    let stderr_file = String::from_utf8_lossy(&file_out.stderr);
+    assert!(
+        stderr_file.contains("failed to write"),
+        "expected explicit output-file write error on stderr, got: {stderr_file}"
+    );
+}

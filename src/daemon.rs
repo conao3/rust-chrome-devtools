@@ -493,8 +493,8 @@ pub(crate) fn bind_session(
     if bytes == 0 {
         return Err("daemon closed connection before bind response".to_string());
     }
-    let response = response.trim_end();
-    if let Some(message) = response.strip_prefix("error=") {
+    let response = response.trim_end_matches(['\r', '\n']);
+    if let Some(message) = crate::router::decode_control_error(response) {
         if message.starts_with("unknown session") {
             return Err(format!(
                 "{message}; mint a new one: chrome-devtools session create-session --profile {profile_name}"
@@ -505,7 +505,7 @@ pub(crate) fn bind_session(
                 "{message}; another invocation is bound to this session, wait for it or mint a separate one: chrome-devtools session create-session --profile {profile_name}"
             ));
         }
-        return Err(message.to_string());
+        return Err(message);
     }
     if !response.starts_with("bound=") {
         return Err(format!("unexpected bind response: {response}"));
@@ -588,8 +588,10 @@ pub(crate) fn stop_daemon(profile: &Profile, force: bool) -> Result<DaemonStop, 
     if is_daemon_ready(profile)? {
         let command = if force { "stop force" } else { "stop" };
         let response = send_daemon_control(profile, command)?;
-        if let Some(message) = response.trim_end().strip_prefix("error=") {
-            return Ok(DaemonStop::Refused(message.to_string()));
+        if let Some(message) =
+            crate::router::decode_control_error(response.trim_end_matches(['\r', '\n']))
+        {
+            return Ok(DaemonStop::Refused(message));
         }
         wait_for_daemon_stop(profile, Duration::from_secs(5))?;
         return Ok(DaemonStop::Stopped);

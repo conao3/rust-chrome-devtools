@@ -284,14 +284,23 @@ pub(crate) fn run() -> Result<()> {
 
     let inspect_only = matches!(&cli.command, Command::Profile(ProfileCommand::Doctor(_)));
     let config = load_config(!inspect_only)?;
-    let (name, value, output_file) = dispatch(&config, cli.command)?;
+    let (name, value, output_file) = dispatch(&config, cli.command, cli.output)?;
+    write_command_output(name, value, cli.output, output_file.as_deref())
+}
+
+pub(crate) fn write_command_output(
+    name: &str,
+    value: Value,
+    output_format: OutputFormat,
+    output_file: Option<&std::path::Path>,
+) -> Result<()> {
     let rendered = output::render(
         &grammar::pascal_case(name),
         Response { value, text: None },
-        cli.output,
+        output_format,
     )?;
     match output_file {
-        Some(path) => fs::write(&path, rendered)
+        Some(path) => fs::write(path, rendered)
             .map_err(|error| other(format!("failed to write {}: {error}", path.display()))),
         None => output::print_stdout(&rendered),
     }
@@ -303,7 +312,7 @@ fn done(name: &'static str, value: Value) -> Result<Dispatched> {
     Ok((name, value, None))
 }
 
-fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
+fn dispatch(config: &Config, command: Command, output_format: OutputFormat) -> Result<Dispatched> {
     match command {
         Command::Session(SessionCommand::Create(args)) => done(
             "create-session",
@@ -339,7 +348,7 @@ fn dispatch(config: &Config, command: Command) -> Result<Dispatched> {
             };
             done("list-direct-tools", tools_output(&response)?)
         }
-        Command::Mcp(McpCommand::RunBatch(args)) => run_batch(config, args),
+        Command::Mcp(McpCommand::RunBatch(args)) => run_batch(config, args, output_format),
         Command::Mcp(McpCommand::ForwardRequests(args)) => {
             crate::router::validate_session_id(&args.session_id).map_err(parameter)?;
             call_daemon(&profile(config, &args.profile)?, &args.session_id)?;
@@ -611,7 +620,11 @@ fn profiles_in_scope(config: &Config, name: Option<&str>) -> Result<Vec<Profile>
     }
 }
 
-fn run_batch(config: &Config, args: RunBatchArgs) -> Result<Dispatched> {
+fn run_batch(
+    config: &Config,
+    args: RunBatchArgs,
+    output_format: OutputFormat,
+) -> Result<Dispatched> {
     crate::router::validate_session_id(&args.session_id).map_err(parameter)?;
     let steps = parse_steps(&args.steps)?;
     let options = BatchOptions {
@@ -635,13 +648,13 @@ fn run_batch(config: &Config, args: RunBatchArgs) -> Result<Dispatched> {
     match failure {
         None => Ok(("run-batch", value, args.output_file)),
         Some(error) => {
-            let rendered =
-                serde_json::to_string_pretty(&value).map_err(|error| other(error.to_string()))?;
-            match &args.output_file {
-                Some(path) => {
-                    let _ = fs::write(path, format!("{rendered}\n"));
-                }
-                None => output::print_stdout(&format!("{rendered}\n"))?,
+            if let Err(write_error) = write_command_output(
+                "run-batch",
+                value,
+                output_format,
+                args.output_file.as_deref(),
+            ) {
+                eprintln!("error: {write_error}");
             }
             Err(error)
         }
@@ -667,7 +680,7 @@ fn control_line(profile: &Profile, command: &str) -> Result<String> {
         .lines()
         .next()
         .ok_or_else(|| other("daemon returned empty response"))?;
-    if let Some(message) = line.strip_prefix("error=") {
+    if let Some(message) = crate::router::decode_control_error(line) {
         return Err(target(message));
     }
     Ok(line.to_string())
@@ -767,7 +780,7 @@ pub(crate) fn session_value(line: &str) -> Value {
             if raw.is_empty() {
                 Value::Null
             } else {
-                Value::String(raw)
+                Value::String(crate::router::decode_control_field(&raw))
             }
         } else {
             typed_value(&raw)
