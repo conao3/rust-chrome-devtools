@@ -1,5 +1,6 @@
 use crate::config::*;
 use crate::daemon::*;
+use crate::error::{Error, Result};
 use crate::lock::*;
 use serde_json::{Value, json};
 use std::env;
@@ -43,14 +44,14 @@ pub(crate) enum DisplayMode {
 }
 
 impl DisplayMode {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw.trim() {
             "" | "auto" => Ok(Self::Auto),
             "sellaite" => Ok(Self::Sellaite),
             "host" => Ok(Self::Host),
-            other => Err(format!(
+            other => Err(Error::Parameter(format!(
                 "{DISPLAY_ENV}={other} is not a display mode; use auto, sellaite or host"
-            )),
+            ))),
         }
     }
 
@@ -80,7 +81,7 @@ impl DisplayKind {
     }
 }
 
-pub(crate) fn default_display_mode() -> Result<DisplayMode, String> {
+pub(crate) fn default_display_mode() -> Result<DisplayMode> {
     match env::var(DISPLAY_ENV) {
         Ok(raw) => DisplayMode::parse(&raw),
         Err(_) => Ok(DisplayMode::Auto),
@@ -90,7 +91,7 @@ pub(crate) fn default_display_mode() -> Result<DisplayMode, String> {
 /// The display mode used when nothing asks for one explicitly. CHROME_DEVTOOLS_DISPLAY applies
 /// only to profiles without wayland_display: a configured socket is never left for the host
 /// display unless `--display host` asks for it.
-pub(crate) fn default_display_mode_for(profile: &Profile) -> Result<DisplayMode, String> {
+pub(crate) fn default_display_mode_for(profile: &Profile) -> Result<DisplayMode> {
     let mode = default_display_mode()?;
     Ok(if profile.wayland_display.is_some() {
         DisplayMode::Auto
@@ -115,10 +116,10 @@ pub(crate) enum LaunchTarget {
 /// names a socket that does not exist.
 pub(crate) fn decide_launch_target(
     mode: DisplayMode,
-    configured_wayland: Option<Result<PathBuf, String>>,
-    sellaite: Result<Option<PathBuf>, String>,
+    configured_wayland: Option<Result<PathBuf>>,
+    sellaite: Result<Option<PathBuf>>,
     linux: bool,
-) -> Result<LaunchTarget, String> {
+) -> Result<LaunchTarget> {
     match mode {
         DisplayMode::Host => Ok(LaunchTarget::Host),
         DisplayMode::Sellaite => {
@@ -127,9 +128,9 @@ pub(crate) fn decide_launch_target(
             }
             match sellaite? {
                 Some(path) => Ok(LaunchTarget::OnDemandSellaite(path)),
-                None => Err(format!(
+                None => Err(Error::Target(format!(
                     "display mode sellaite needs the sellaite command, but it is not in PATH ({SELLAITE_COMMAND_ENV} overrides it); Chrome is not started on the host display. use --display host to run it on your screen"
-                )),
+                ))),
             }
         }
         DisplayMode::Auto => {
@@ -147,17 +148,14 @@ pub(crate) fn decide_launch_target(
     }
 }
 
-pub(crate) fn configured_wayland(profile: &Profile) -> Option<Result<PathBuf, String>> {
+pub(crate) fn configured_wayland(profile: &Profile) -> Option<Result<PathBuf>> {
     profile.wayland_display.as_ref()?;
     Some(profile_wayland_display(profile).and_then(|path| {
-        path.ok_or_else(|| format!("profile {} has no wayland_display", profile.name))
+        path.ok_or_else(|| Error::Other(format!("profile {} has no wayland_display", profile.name)))
     }))
 }
 
-pub(crate) fn resolve_launch_target(
-    profile: &Profile,
-    mode: DisplayMode,
-) -> Result<LaunchTarget, String> {
+pub(crate) fn resolve_launch_target(profile: &Profile, mode: DisplayMode) -> Result<LaunchTarget> {
     let needs_sellaite = profile.wayland_display.is_none() && mode != DisplayMode::Host;
     let sellaite = if needs_sellaite {
         find_sellaite_command()
@@ -174,14 +172,14 @@ pub(crate) fn resolve_launch_target(
 
 /// The sellaite binary: CHROME_DEVTOOLS_SELLAITE_COMMAND when set (empty disables sellaite), else
 /// `sellaite` from PATH on Linux.
-pub(crate) fn find_sellaite_command() -> Result<Option<PathBuf>, String> {
+pub(crate) fn find_sellaite_command() -> Result<Option<PathBuf>> {
     match env::var_os(SELLAITE_COMMAND_ENV) {
         Some(raw) if raw.is_empty() => Ok(None),
         Some(raw) => resolve_program(&raw).map(Some).ok_or_else(|| {
-            format!(
+            Error::Parameter(format!(
                 "{SELLAITE_COMMAND_ENV}={} was not found",
                 raw.to_string_lossy()
-            )
+            ))
         }),
         None if cfg!(target_os = "linux") => Ok(resolve_program(OsStr::new("sellaite"))),
         None => Ok(None),
@@ -289,14 +287,11 @@ impl SellaiteRuntime {
     }
 }
 
-pub(crate) fn sellaite_runtime_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn sellaite_runtime_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.sellaite.json", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn write_sellaite_runtime(
-    profile: &Profile,
-    runtime: &SellaiteRuntime,
-) -> Result<(), String> {
+pub(crate) fn write_sellaite_runtime(profile: &Profile, runtime: &SellaiteRuntime) -> Result<()> {
     let _ = crate::daemon::ensure_daemon_dir()?;
     let path = sellaite_runtime_path(profile)?;
     crate::config::write_private_file_atomically(
@@ -394,7 +389,7 @@ pub(crate) fn display_status(profile: &Profile, running: bool) -> (Value, Value,
 
 /// Stops the profile's Chrome and waits until it and its on-demand desktop are gone, so the next
 /// Chrome gets an unlocked user data dir.
-pub(crate) fn stop_profile_and_wait(profile: &Profile, timeout: Duration) -> Result<bool, String> {
+pub(crate) fn stop_profile_and_wait(profile: &Profile, timeout: Duration) -> Result<bool> {
     let stopped = stop_profile(profile)?;
     let started = Instant::now();
     let mut killed = false;
@@ -409,11 +404,11 @@ pub(crate) fn stop_profile_and_wait(profile: &Profile, timeout: Duration) -> Res
         }
         let elapsed = started.elapsed();
         if elapsed >= timeout {
-            return Err(format!(
+            return Err(Error::Target(format!(
                 "Chrome of profile {} did not exit within {} seconds",
                 profile.name,
                 timeout.as_secs()
-            ));
+            )));
         }
         if !chrome_gone && !killed && elapsed >= timeout / 2 {
             let user_data_dir = expand_home(&profile.user_data_dir)?;
@@ -477,7 +472,9 @@ impl StartedDesktop {
 }
 
 /// Reads the desktop from a start_desktop tools/call response.
-pub(crate) fn parse_start_desktop_response(response: &Value) -> Result<StartedDesktop, String> {
+pub(crate) fn parse_start_desktop_response(
+    response: &Value,
+) -> std::result::Result<StartedDesktop, String> {
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         return Err(format!("sellaite start_desktop failed: {error}"));
     }
@@ -513,7 +510,7 @@ fn wait_response(
     lines: &mpsc::Receiver<String>,
     id: u64,
     deadline: Instant,
-) -> Result<Value, String> {
+) -> std::result::Result<Value, String> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let line = match lines.recv_timeout(remaining) {
@@ -537,7 +534,7 @@ fn wait_response(
     }
 }
 
-fn send_line(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
+fn send_line(stdin: &mut ChildStdin, value: &Value) -> std::result::Result<(), String> {
     writeln!(stdin, "{value}")
         .and_then(|()| stdin.flush())
         .map_err(|error| format!("failed to write to sellaite: {error}"))
@@ -546,7 +543,7 @@ fn send_line(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
 fn start_desktop(
     stdin: &mut ChildStdin,
     lines: &mpsc::Receiver<String>,
-) -> Result<StartedDesktop, String> {
+) -> std::result::Result<StartedDesktop, String> {
     let deadline = Instant::now() + SELLAITE_HANDSHAKE_TIMEOUT;
     send_line(
         stdin,
@@ -610,29 +607,37 @@ fn tear_down_sellaite(mut sellaite: Child, stdin: ChildStdin) {
 /// The hidden `daemon run-sellaite-chrome` process: starts a sellaite desktop, runs Chrome in it,
 /// and tears the desktop down once Chrome exits. It runs in the Chrome scope, so restarting the
 /// daemon leaves it and Chrome running.
-pub(crate) fn run_sellaite_chrome(profile: &Profile, port: u16) -> Result<(), String> {
+pub(crate) fn run_sellaite_chrome(profile: &Profile, port: u16) -> Result<()> {
     // SAFETY: the handler only stores into an atomic.
     unsafe {
         signal(SIGTERM, request_terminate);
         signal(SIGINT, request_terminate);
     }
-    let sellaite_path = find_sellaite_command()?
-        .ok_or_else(|| format!("sellaite is not available ({SELLAITE_COMMAND_ENV})"))?;
+    let sellaite_path = find_sellaite_command()?.ok_or_else(|| {
+        Error::Target(format!(
+            "sellaite is not available ({SELLAITE_COMMAND_ENV})"
+        ))
+    })?;
     let mut sellaite = Command::new(&sellaite_path)
         .args(["mcp", "serve-mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|error| format!("failed to run {}: {error}", sellaite_path.display()))?;
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to run {}: {error}",
+                sellaite_path.display()
+            ))
+        })?;
     let mut stdin = sellaite
         .stdin
         .take()
-        .ok_or_else(|| "failed to open sellaite stdin".to_string())?;
+        .ok_or_else(|| Error::Other("failed to open sellaite stdin".to_string()))?;
     let stdout = sellaite
         .stdout
         .take()
-        .ok_or_else(|| "failed to open sellaite stdout".to_string())?;
+        .ok_or_else(|| Error::Other("failed to open sellaite stdout".to_string()))?;
     let (line_tx, lines) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -646,7 +651,7 @@ pub(crate) fn run_sellaite_chrome(profile: &Profile, port: u16) -> Result<(), St
         Ok(desktop) => desktop,
         Err(error) => {
             tear_down_sellaite(sellaite, stdin);
-            return Err(error);
+            return Err(Error::Target(error));
         }
     };
     let wayland_socket = desktop.wayland_socket();
@@ -669,7 +674,7 @@ pub(crate) fn run_sellaite_chrome(profile: &Profile, port: u16) -> Result<(), St
         Ok(chrome) => chrome,
         Err(error) => {
             tear_down_sellaite(sellaite, stdin);
-            return Err(format!("failed to start Chrome: {error}"));
+            return Err(Error::Target(format!("failed to start Chrome: {error}")));
         }
     };
 
@@ -720,7 +725,7 @@ pub(crate) fn run_sellaite_chrome(profile: &Profile, port: u16) -> Result<(), St
     );
     match status {
         Some(status) if status.success() || terminate_sent.is_some() => Ok(()),
-        Some(status) => Err(format!("Chrome exited with {status}")),
+        Some(status) => Err(Error::Target(format!("Chrome exited with {status}"))),
         None => Ok(()),
     }
 }

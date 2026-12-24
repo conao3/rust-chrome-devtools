@@ -1,6 +1,6 @@
 use crate::config::*;
 use crate::daemon::*;
-use crate::error::{Result, parameter, target};
+use crate::error::{Result, other, parameter, target};
 use crate::router::*;
 use serde_json::Value;
 use std::io::BufReader;
@@ -118,24 +118,30 @@ pub(crate) fn execute_batch(options: &BatchOptions) -> Result<BatchRun> {
     let profile = &options.profile;
     ensure_daemon(profile)?;
     let socket_path = daemon_socket_path(profile)?;
-    let mut stream = UnixStream::connect(&socket_path)
-        .map_err(|error| format!("failed to connect {}: {error}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(&socket_path).map_err(|error| {
+        target(format!(
+            "failed to connect {}: {error}",
+            socket_path.display()
+        ))
+    })?;
     let mut read_stream = stream
         .try_clone()
-        .map_err(|error| format!("failed to clone daemon stream: {error}"))?;
+        .map_err(|error| other(format!("failed to clone daemon stream: {error}")))?;
     let mut reader = BufReader::new(&mut read_stream);
 
-    bind_session(&mut stream, &mut reader, &options.session_id, &profile.name).map_err(target)?;
+    bind_session(&mut stream, &mut reader, &options.session_id, &profile.name)?;
 
     write_json_line(
         &mut stream,
         &mcp_initialize_request("chrome-devtools-batch"),
-    )?;
+    )
+    .map_err(target)?;
     write_json_line(
         &mut stream,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
-    )?;
-    read_response(&mut reader, &mut stream, 1)?;
+    )
+    .map_err(target)?;
+    read_response(&mut reader, &mut stream, 1).map_err(target)?;
 
     let mut results: Vec<Value> = Vec::new();
     let mut next_id: u64 = 2;
@@ -176,8 +182,8 @@ pub(crate) fn execute_batch(options: &BatchOptions) -> Result<BatchRun> {
                         "arguments": arguments,
                     }
                 });
-                write_json_line(&mut stream, &request.to_string())?;
-                let response_line = read_response(&mut reader, &mut stream, id)?;
+                write_json_line(&mut stream, &request.to_string()).map_err(target)?;
+                let response_line = read_response(&mut reader, &mut stream, id).map_err(target)?;
                 let response_value: Value =
                     serde_json::from_str(&response_line).unwrap_or(Value::Null);
                 let result_value = response_value.get("result").cloned();

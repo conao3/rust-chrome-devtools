@@ -190,7 +190,7 @@ struct NewTabArgs {
     #[arg(long)]
     profile: String,
     /// URL to open in the new tab
-    #[arg(long, default_value = "about:blank")]
+    #[arg(long, default_value = "about:blank", value_hint = clap::ValueHint::Url)]
     url: String,
 }
 
@@ -475,7 +475,7 @@ fn dispatch(config: &Config, command: Command, output_format: OutputFormat) -> R
         Command::Profile(ProfileCommand::NewTab(args)) => {
             let profile = profile(config, &args.profile)?;
             let port = ready_chrome_port(&profile)?;
-            let (id, url, title) = crate::cdp::new_target(port, &args.url)?;
+            let (id, url, title) = crate::cdp::new_target(port, &args.url).map_err(target)?;
             done(
                 "new-tab",
                 json!({"Profile": profile.name, "TargetId": id, "Url": url, "Title": title}),
@@ -544,7 +544,7 @@ const SWITCH_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 fn start_profile(profile: &Profile, requested: Option<DisplayMode>, force: bool) -> Result<Value> {
     let mode = match requested {
         Some(mode) => mode,
-        None => default_display_mode_for(profile).map_err(crate::error::parameter)?,
+        None => default_display_mode_for(profile)?,
     };
     let running = reusable_chrome_port(profile)?;
     let daemon_running = is_daemon_ready(profile)?;
@@ -609,8 +609,8 @@ fn start_profile_value(
 }
 
 fn profile(config: &Config, name: &str) -> Result<Profile> {
-    validate_profile_name(name).map_err(crate::error::parameter)?;
-    find_profile(config, name).map_err(target)
+    validate_profile_name(name)?;
+    find_profile(config, name)
 }
 
 fn profiles_in_scope(config: &Config, name: Option<&str>) -> Result<Vec<Profile>> {
@@ -679,7 +679,7 @@ fn control_line(profile: &Profile, command: &str) -> Result<String> {
     let line = response
         .lines()
         .next()
-        .ok_or_else(|| other("daemon returned empty response"))?;
+        .ok_or_else(|| target("daemon returned empty response"))?;
     if let Some(message) = crate::router::decode_control_error(line) {
         return Err(target(message));
     }

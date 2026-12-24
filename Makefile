@@ -16,3 +16,7 @@ test:
 
 .PHONY: check
 check: fmt-check lint test
+
+.PHONY: proofs
+proofs:
+	cd proofs && lake build --wfail

@@ -2,3 +2,7 @@
 /result
 /.direnv
 *.log
+/.claude/
+/.claude-dev/
+/.codex/
+.lake/

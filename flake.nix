@@ -12,6 +12,7 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
       ];
 
@@ -26,7 +27,7 @@
           };
           chromeDevtoolsMcp = pkgs.callPackage ./nix/chrome-devtools-mcp.nix { };
           runtimePackages = [
-            pkgs.nodejs_latest
+            pkgs.nodejs
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.google-chrome
@@ -41,11 +42,21 @@
             };
           };
 
+          checks.proofs = pkgs.runCommand "chrome-devtools-proofs" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+            cp -r ${pkgs.lib.cleanSource ./proofs} proofs
+            chmod -R u+w proofs
+            cd proofs
+            rm -rf .lake
+            lake build --wfail
+            touch $out
+          '';
+
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo
               clippy
-              nodejs_latest
+              lean4
+              nodejs
               pkg-config
               rust-analyzer
               rustc

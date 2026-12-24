@@ -38,3 +38,38 @@ jobs:
       - run: make fmt-check
       - run: make lint
       - run: make test
+
+  macos:
+    name: Unit tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ci-
+            ${{ runner.os }}-cargo-
+      - run: cargo test --locked --bins
+
+  nix:
+    name: Nix checks and packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.1
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+      - run: nix flake check --print-build-logs
+      - run: nix build --no-link --print-build-logs .#chrome-devtools-mcp .#default

@@ -168,11 +168,13 @@ while IFS= read -r line; do
         continue
       fi
       if [ "${FAKE_MCP_HANG_TOOL:-}" = "$name" ]; then
+        printf '%s\n' "$name" >> "${HOME}/fake-mcp-waiting"
         sleep "${FAKE_MCP_HANG_SECS:-60}"
       fi
       # A slow tool answers from the background, like chrome-devtools-mcp answering other pages'
       # tools while one page is busy.
       if [ "${FAKE_MCP_SLOW_TOOL:-}" = "$name" ]; then
+        printf '%s\n' "$name" >> "${HOME}/fake-mcp-waiting"
         slow_page=$(field_number "$line" pageId)
         ( sleep "${FAKE_MCP_SLOW_SECS:-3}"; tool_response "$id" "slow done page=$slow_page" "{}" ) &
         continue

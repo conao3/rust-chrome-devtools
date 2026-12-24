@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::error::{Error, Result};
 use std::env;
 use std::fs;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -22,7 +23,7 @@ impl Drop for ProfileLock {
     }
 }
 
-pub(crate) fn profile_lock_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn profile_lock_path(profile: &Profile) -> Result<PathBuf> {
     Ok(profile_lock_path_in(&cache_dir()?, profile))
 }
 
@@ -32,14 +33,11 @@ pub(crate) fn profile_lock_path_in(cache_root: &Path, profile: &Profile) -> Path
         .join(format!("{}.lock", safe_lock_name(&profile.name)))
 }
 
-pub(crate) fn acquire_profile_lock(profile: &Profile) -> Result<ProfileLock, String> {
+pub(crate) fn acquire_profile_lock(profile: &Profile) -> Result<ProfileLock> {
     acquire_profile_lock_in(&cache_dir()?, profile)
 }
 
-pub(crate) fn acquire_profile_lock_in(
-    cache_root: &Path,
-    profile: &Profile,
-) -> Result<ProfileLock, String> {
+pub(crate) fn acquire_profile_lock_in(cache_root: &Path, profile: &Profile) -> Result<ProfileLock> {
     let path = profile_lock_path_in(cache_root, profile);
     let lock_dir = cache_root.join("locks");
     ensure_private_dir(cache_root)?;
@@ -59,18 +57,18 @@ pub(crate) fn acquire_profile_lock_in(
         use std::os::unix::fs::OpenOptionsExt;
         guard_options.mode(0o600);
     }
-    let guard = guard_options
-        .open(&guard_path)
-        .map_err(|error| format!("failed to open {}: {error}", guard_path.display()))?;
+    let guard = guard_options.open(&guard_path).map_err(|error| {
+        Error::Other(format!("failed to open {}: {error}", guard_path.display()))
+    })?;
     set_private_file_permissions(&guard_path)?;
     let timeout = lock_timeout();
     let started = Instant::now();
     let blocked = || {
-        format!(
+        Error::Target(format!(
             "profile {} is locked by another chrome-devtools MCP session: {}",
             profile.name,
             path.display()
-        )
+        ))
     };
     loop {
         match guard.try_lock() {
@@ -78,7 +76,10 @@ pub(crate) fn acquire_profile_lock_in(
             Err(TryLockError::WouldBlock) if started.elapsed() >= timeout => return Err(blocked()),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(250)),
             Err(TryLockError::Error(error)) => {
-                return Err(format!("failed to lock {}: {error}", guard_path.display()));
+                return Err(Error::Other(format!(
+                    "failed to lock {}: {error}",
+                    guard_path.display()
+                )));
             }
         }
     }
@@ -105,8 +106,9 @@ pub(crate) fn acquire_profile_lock_in(
                     }
                     None => format!("pid={pid}\nprofile={}\n", profile.name),
                 };
-                file.write_all(record.as_bytes())
-                    .map_err(|error| format!("failed to write {}: {error}", lock.path.display()))?;
+                file.write_all(record.as_bytes()).map_err(|error| {
+                    Error::Other(format!("failed to write {}: {error}", lock.path.display()))
+                })?;
                 return Ok(lock);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -120,7 +122,10 @@ pub(crate) fn acquire_profile_lock_in(
                 thread::sleep(Duration::from_millis(250));
             }
             Err(error) => {
-                return Err(format!("failed to create {}: {error}", path.display()));
+                return Err(Error::Other(format!(
+                    "failed to create {}: {error}",
+                    path.display()
+                )));
             }
         }
     }
@@ -134,11 +139,16 @@ pub(crate) fn lock_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(300))
 }
 
-fn remove_stale_lock(path: &Path) -> Result<bool, String> {
+fn remove_stale_lock(path: &Path) -> Result<bool> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(format!("failed to read lock {}: {error}", path.display())),
+        Err(error) => {
+            return Err(Error::Other(format!(
+                "failed to read lock {}: {error}",
+                path.display()
+            )));
+        }
     };
     let Some(pid) = parse_lock_pid(&content) else {
         return Ok(false);
@@ -151,10 +161,10 @@ fn remove_stale_lock(path: &Path) -> Result<bool, String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(format!(
+        Err(error) => Err(Error::Other(format!(
             "failed to remove stale lock {}: {error}",
             path.display()
-        )),
+        ))),
     }
 }
 

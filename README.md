@@ -147,10 +147,10 @@ Profile keys:
 
 - `name` (required): the profile name passed to `--profile`. Use one nonempty filename, not `.` or `..`, with no slash, backslash, control characters, or leading/trailing whitespace. Runtime filenames replace everything except ASCII letters, digits, hyphens and underscores with underscores; two profiles in the same configuration cannot have the same runtime name (case-insensitive on macOS).
 - `user_data_dir`: Chrome's user data directory. `~/` is expanded. Default: `~/.config/chrome-devtools/profiles/<name>`.
-- `wayland_display`: absolute path of a Wayland compositor socket, such as a headless sway desktop. `~/` is expanded. When set, every Chrome the CLI launches for the profile gets `WAYLAND_DISPLAY=<path>`, runs without `DISPLAY` and with `--ozone-platform=wayland` (after any `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`), so its windows open on that desktop and never on the screen of the shell that ran the command. `XDG_RUNTIME_DIR` and the D-Bus address stay as they are, so the keyring and 1Password keep working. If the socket does not exist when Chrome has to be launched, the command fails with `wayland_display <path> of profile <name> does not exist; the systemd user unit sellaite-chrome-desktop must be running ...` instead of falling back to `DISPLAY`; `daemon start-daemon` checks this before it starts the daemon. A Chrome that is already running for the profile is reused as it is, so after adding the key stop the daemon and the profile (`daemon stop-daemon`, then `profile stop-profile`) once. `profile list-profiles` and `profile get-profile-status` show the value as `WaylandDisplay`.
+- `wayland_display`: absolute path of a Wayland compositor socket, such as a headless sway desktop. `~/` is expanded. When set, every Chrome the CLI launches for the profile gets `WAYLAND_DISPLAY=<path>`, runs without `DISPLAY` and with `--ozone-platform=wayland` (after any `CHROME_DEVTOOLS_CHROME_EXTRA_ARGS`), so its windows open on that desktop and never on the screen of the shell that ran the command. `XDG_RUNTIME_DIR` and the D-Bus address stay as they are, so the keyring and 1Password keep working. If the socket does not exist when Chrome has to be launched, the command fails with `wayland_display <path> of profile <name> does not exist; the Wayland compositor that owns the socket must be running ...` instead of falling back to `DISPLAY`; `daemon start-daemon` checks this before it starts the daemon. A Chrome that is already running for the profile is reused as it is, so after adding the key stop the daemon and the profile (`daemon stop-daemon`, then `profile stop-profile`) once. `profile list-profiles` and `profile get-profile-status` show the value as `WaylandDisplay`.
 - `disabled_tools`: tools the profile's daemon hides from its clients, as one string of names separated by commas or whitespace. A name ending in `*` matches every tool that starts with the rest, and `*` alone matches every tool. Default when the key is missing: `take_screenshot`, `lighthouse_audit`, `take_heapsnapshot`, `performance_*`, `screencast_*`, `wait_for`, `resize_page`, `open_devtools`, `reveal_in_devtools`. `""` disables nothing. See Disabled tools.
 
-The deprecated `port` key is ignored with a warning; any other key is rejected with `unknown profile key`.
+The file is TOML, and every value is a string. Any other key is an error, as is a value of another type; the message names the line.
 
 Environment overrides:
 
@@ -193,6 +193,8 @@ The daemon sends the requests of all sessions to MCP at the same time, so page t
 A session's tab is opened when the session makes its first call. The daemon opens it in the background over CDP (`Target.createTarget`) and asks MCP for its page id with `page_id_for_target`, a tool the Nix package of chrome-devtools-mcp adds. That tool reads MCP's page list outside every queue, so a new session does not wait for other sessions' calls. The daemon uses the tool for itself: it is not in `tools/list`, and a client call of it fails. With a chrome-devtools-mcp that lacks the tool (the npm package that `npx` runs), the daemon opens the tab with `new_page`, a whole-browser call.
 
 Sessions still wait for each other on whole-browser calls. A page call that runs for minutes stalls the profile as soon as any whole-browser call queues behind it, and a new session's first page tool then waits too. The default `disabled_tools` and the daemon-native tools keep such calls rare: `evaluate_script` (without uid `args`) and `navigate_page` run in the daemon over CDP and never enter MCP's queues.
+
+`close_page` and `close_page_quiet` close only tabs of the calling session or of none. A tab belongs to the session that opened it, also while another session has selected it; a tab that no session opened can be closed by every session that selected it. Closing another session's tab gets an `isError: true` result that names the owner. `session close-session` ends a session and closes the tab it opened.
 
 Chrome is always launched with `--disable-features=PasswordLeakDetection`: the native "Change your password" dialog is invisible to MCP snapshots and blocks page input, which makes automated actions appear to hang. Chrome flags only apply when the daemon starts a new Chrome process; an already-running Chrome for the profile is reused as-is, so after upgrading run `chrome-devtools daemon stop-daemon --profile <name>` followed by `chrome-devtools profile stop-profile --profile <name>` (kills Chrome) once.
 
@@ -281,7 +283,7 @@ When an operation needs the page to be visible, make its new tab active with `se
 
 ## Commands
 
-The CLI takes input in the AWS CLI grammar: `chrome-devtools [global options] <command> <subcommand> [--parameter value ...]`. Every parameter is named, booleans come in `--flag` / `--no-flag` pairs, a value starting with `file://` is read from that file (`file:///dev/stdin` reads standard input), and the global options are `--output json|text|table` (default `json`), `--debug` and `--version`. `help` works at every level (`chrome-devtools help`, `chrome-devtools mcp help`, `chrome-devtools mcp run-batch help`).
+The CLI takes input in the AWS CLI grammar: `chrome-devtools [global options] <command> <subcommand> [--parameter value ...]`. Every parameter is named, booleans come in `--flag` / `--no-flag` pairs, a parameter value starting with `file://` is read from that file (`file:///dev/stdin` reads standard input) except for URL parameters (`--url`), which keep it as a URL, and nothing after `--` is read from a file; the global options are `--output json|text|table` (default `json`), `--debug` and `--version`. `help` works at every level (`chrome-devtools help`, `chrome-devtools mcp help`, `chrome-devtools mcp run-batch help`).
 
 ```sh
 chrome-devtools session create-session --profile default
@@ -303,7 +305,7 @@ chrome-devtools profile new-tab --profile default [--url <url>]
 chrome-devtools profile stop-profile --profile default [--force]
 ```
 
-Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax or parameter error (including an invalid step), `254` an error on the target side (unknown profile, unknown or busy session, a refused stop, an MCP error that stopped a batch), `255` any other failure.
+Output is JSON with PascalCase keys. Exit codes: `0` success, `252` a syntax, parameter or configuration error (including an invalid step, a malformed config file and an invalid `CHROME_DEVTOOLS_*` value), `254` an error on the target side (unknown profile, locked profile, unknown or busy session, a refused stop, a daemon, Chrome or display that cannot be started or reached, an MCP error that stopped a batch), `255` any other failure, such as a file that cannot be written.
 
 Use `profile doctor` to inspect runtime files without connecting to Chrome or the daemon, starting anything, or changing files. It reports a `Profiles` array (all configured profiles by default, or only the named profile). If there is no config yet, it inspects the implicit `default` profile without creating it. The records are:
 
@@ -367,7 +369,12 @@ This repository intentionally provides Rust through the Nix flake development sh
 ```sh
 nix develop -c make check
 nix develop -c make fmt
+nix develop -c make proofs
+nix flake check
+nix build --no-link .#chrome-devtools-mcp .#default
 ```
+
+`make proofs` checks the Lean 4 models in `proofs/`: the queue gate, snapshot uid isolation, the encoding of new-tab URLs and the fields of control lines. `nix flake check` runs them too, with the formatting checks. The Nix build of `.#default` runs the unit tests, and on Linux the integration tests as well.
 
 ## Release
 

@@ -1,5 +1,6 @@
 use crate::config::*;
 use crate::display::*;
+use crate::error::{Error, Result};
 use crate::lock::*;
 use crate::router::*;
 use std::env;
@@ -34,11 +35,11 @@ use std::time::UNIX_EPOCH;
 
 pub(crate) const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn daemon_dir() -> Result<PathBuf, String> {
+pub(crate) fn daemon_dir() -> Result<PathBuf> {
     Ok(cache_dir()?.join("daemons"))
 }
 
-pub(crate) fn ensure_daemon_dir() -> Result<PathBuf, String> {
+pub(crate) fn ensure_daemon_dir() -> Result<PathBuf> {
     let root = cache_dir()?;
     ensure_private_dir(&root)?;
     let dir = root.join("daemons");
@@ -46,35 +47,38 @@ pub(crate) fn ensure_daemon_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub(crate) fn daemon_socket_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn daemon_socket_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.sock", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn daemon_pid_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn daemon_pid_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.pid", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn daemon_log_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn daemon_log_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.log", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn chrome_log_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn chrome_log_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.chrome.log", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn daemon_port_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn daemon_port_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.port", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn daemon_health_path(profile: &Profile) -> Result<PathBuf, String> {
+pub(crate) fn daemon_health_path(profile: &Profile) -> Result<PathBuf> {
     Ok(daemon_dir()?.join(format!("{}.health", safe_lock_name(&profile.name))))
 }
 
-pub(crate) fn record_daemon_exit_to(path: &Path, result: &Result<(), String>) {
+pub(crate) fn record_daemon_exit_to(path: &Path, result: &Result<()>) {
     let now = unix_secs(SystemTime::now());
     let line = match result {
         Ok(()) => format!("ts={now} exit=ok reason=stop\n"),
-        Err(reason) => format!("ts={now} exit=error reason={}\n", reason.replace('\n', " ")),
+        Err(reason) => format!(
+            "ts={now} exit=error reason={}\n",
+            reason.message().replace('\n', " ")
+        ),
     };
     if let Some(parent) = path.parent() {
         let _ = ensure_private_dir(parent);
@@ -84,7 +88,7 @@ pub(crate) fn record_daemon_exit_to(path: &Path, result: &Result<(), String>) {
     }
 }
 
-pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<(), String>) {
+pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<()>) {
     let Ok(path) = daemon_health_path(profile) else {
         return;
     };
@@ -158,7 +162,7 @@ pub(crate) fn parse_runtime_port(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok().filter(|port| *port != 0)
 }
 
-pub(crate) fn write_runtime_port(profile: &Profile, port: u16) -> Result<(), String> {
+pub(crate) fn write_runtime_port(profile: &Profile, port: u16) -> Result<()> {
     let _ = ensure_daemon_dir()?;
     let path = daemon_port_path(profile)?;
     write_private_file_atomically(&path, port.to_string().as_bytes())
@@ -168,16 +172,16 @@ pub(crate) fn current_port(profile: &Profile) -> Option<u16> {
     read_runtime_port(profile)
 }
 
-pub(crate) fn pick_free_port() -> Result<u16, String> {
+pub(crate) fn pick_free_port() -> Result<u16> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .map_err(|error| format!("failed to acquire a free port: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to acquire a free port: {error}")))?;
     let addr = listener
         .local_addr()
-        .map_err(|error| format!("failed to read local addr: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to read local addr: {error}")))?;
     Ok(addr.port())
 }
 
-pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
+pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>> {
     if is_daemon_ready(profile)? {
         return Ok(None);
     }
@@ -189,12 +193,12 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
     let _ = ensure_daemon_dir()?;
 
     let current_exe = env::current_exe()
-        .map_err(|error| format!("failed to locate current executable: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to locate current executable: {error}")))?;
     let log_path = daemon_log_path(profile)?;
     let log = open_private_append(&log_path)?;
     let log_for_stderr = log
         .try_clone()
-        .map_err(|error| format!("failed to clone daemon log handle: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to clone daemon log handle: {error}")))?;
 
     let mut child = own_scope_command(&current_exe, &profile.name, "daemon")
         .arg("daemon")
@@ -206,7 +210,7 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_for_stderr))
         .spawn()
-        .map_err(|error| format!("failed to start daemon: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to start daemon: {error}")))?;
 
     let pid = child.id();
     let started = Instant::now();
@@ -237,16 +241,16 @@ pub(crate) fn start_daemon(profile: &Profile) -> Result<Option<u32>, String> {
         let _ = child.wait();
     });
     if let Some(error) = failure {
-        return Err(format!(
+        return Err(Error::Target(format!(
             "failed to start daemon process {pid} for profile {}: {error}",
             profile.name
-        ));
+        )));
     }
 
     Ok(Some(pid))
 }
 
-pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
+pub(crate) fn run_daemon(profile: &Profile) -> Result<()> {
     let _ = ensure_daemon_dir()?;
     let socket_path = daemon_socket_path(profile)?;
     let pid_path = daemon_pid_path(profile)?;
@@ -254,10 +258,10 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
 
     if socket_path.exists() {
         fs::remove_file(&socket_path).map_err(|error| {
-            format!(
+            Error::Other(format!(
                 "failed to remove stale socket {}: {error}",
                 socket_path.display()
-            )
+            ))
         })?;
     }
 
@@ -268,10 +272,10 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!(
+            return Err(Error::Other(format!(
                 "failed to remove stale PID record {}: {error}",
                 pid_path.display()
-            ));
+            )));
         }
     }
     let mcp_runtime = start_mcp_runtime(profile, 0)?;
@@ -309,9 +313,9 @@ pub(crate) fn serve_daemon_listener(
     router: &RouterHandle,
     sessions: &SharedSessions,
     profile: &Profile,
-) -> Result<(), String> {
+) -> Result<()> {
     let stopping = Arc::new(AtomicBool::new(false));
-    let (stop_tx, stop_rx) = mpsc::channel::<Result<(), String>>();
+    let (stop_tx, stop_rx) = mpsc::channel::<Result<()>>();
     let mut daemon_result = Ok(());
     while !stopping.load(Ordering::SeqCst) {
         if let Ok(result) = stop_rx.try_recv() {
@@ -355,7 +359,7 @@ pub(crate) fn serve_daemon_listener(
                 }
                 Err(DaemonError::Fatal(message)) => {
                     eprintln!("error: daemon client fatal error: {message}");
-                    let _ = stop_tx.send(Err(message));
+                    let _ = stop_tx.send(Err(Error::Other(message)));
                     stopping.store(true, Ordering::SeqCst);
                 }
             },
@@ -373,14 +377,18 @@ pub(crate) fn serve_daemon_listener(
 pub(crate) fn bind_daemon_listener_and_record_pid(
     socket_path: &Path,
     pid_path: &Path,
-) -> Result<UnixListener, String> {
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|error| format!("failed to bind {}: {error}", socket_path.display()))?;
-    let result = (|| -> Result<(), String> {
+) -> Result<UnixListener> {
+    let listener = UnixListener::bind(socket_path).map_err(|error| {
+        Error::Other(format!("failed to bind {}: {error}", socket_path.display()))
+    })?;
+    let result = (|| -> Result<()> {
         set_private_file_permissions(socket_path)?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("failed to configure {}: {error}", socket_path.display()))?;
+        listener.set_nonblocking(true).map_err(|error| {
+            Error::Other(format!(
+                "failed to configure {}: {error}",
+                socket_path.display()
+            ))
+        })?;
         write_private_file_atomically(pid_path, format!("{}\n", std::process::id()).as_bytes())
     })();
     if let Err(error) = result {
@@ -416,33 +424,38 @@ impl Drop for DaemonRuntimeGuard {
 pub(crate) fn initialize_daemon_mcp(
     mcp_stdin: &mut impl Write,
     mcp_reader: &mut impl BufRead,
-) -> Result<(), String> {
-    write_json_line(mcp_stdin, &mcp_initialize_request("chrome-devtools-daemon"))?;
-    read_response(mcp_reader, mcp_stdin, 1)?;
+) -> Result<()> {
+    write_json_line(mcp_stdin, &mcp_initialize_request("chrome-devtools-daemon"))
+        .map_err(Error::Target)?;
+    read_response(mcp_reader, mcp_stdin, 1).map_err(Error::Target)?;
     write_json_line(
         mcp_stdin,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
     )
+    .map_err(Error::Target)
 }
 
-pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> crate::error::Result<()> {
+pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> Result<()> {
     ensure_daemon(profile)?;
     let socket_path = daemon_socket_path(profile)?;
-    let mut stream = UnixStream::connect(&socket_path)
-        .map_err(|error| format!("failed to connect {}: {error}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(&socket_path).map_err(|error| {
+        Error::Target(format!(
+            "failed to connect {}: {error}",
+            socket_path.display()
+        ))
+    })?;
     let mut read_stream = stream
         .try_clone()
-        .map_err(|error| format!("failed to clone daemon stream: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to clone daemon stream: {error}")))?;
     let mut daemon_reader = BufReader::new(&mut read_stream);
 
-    bind_session(&mut stream, &mut daemon_reader, session_id, &profile.name)
-        .map_err(crate::error::target)?;
+    bind_session(&mut stream, &mut daemon_reader, session_id, &profile.name)?;
 
     let (input_finished, input_result) = mpsc::channel();
     thread::spawn(move || {
         let mut stdin = std::io::stdin().lock();
         let result = std::io::copy(&mut stdin, &mut stream)
-            .map_err(|error| format!("failed to send daemon request: {error}"));
+            .map_err(|error| Error::Target(format!("failed to send daemon request: {error}")));
         // Publish the result before EOF can make the peer close its response stream.
         let _ = input_finished.send(result);
         let _ = stream.shutdown(Shutdown::Write);
@@ -458,14 +471,14 @@ pub(crate) fn call_daemon(profile: &Profile, session_id: &str) -> crate::error::
             crate::router::MAX_MCP_LINE_BYTES,
             "daemon response",
         )
-        .map_err(|error| format!("failed to read daemon response: {error}"))?;
+        .map_err(|error| Error::Target(format!("failed to read daemon response: {error}")))?;
         if bytes == 0 {
             break;
         }
         stdout
             .write_all(line.as_bytes())
             .and_then(|_| stdout.flush())
-            .map_err(|error| format!("failed to write stdout: {error}"))?;
+            .map_err(|error| Error::Other(format!("failed to write stdout: {error}")))?;
     }
 
     // If the daemon closes first, stdin can still be held open by the caller. Do
@@ -481,8 +494,8 @@ pub(crate) fn bind_session(
     reader: &mut impl BufRead,
     session_id: &str,
     profile_name: &str,
-) -> Result<(), String> {
-    crate::router::validate_session_id(session_id)?;
+) -> Result<()> {
+    crate::router::validate_session_id(session_id).map_err(Error::Parameter)?;
     let timeout = bind_timeout();
     let _ = stream.set_read_timeout(Some(timeout));
     let request = format!(
@@ -492,7 +505,7 @@ pub(crate) fn bind_session(
     stream
         .write_all(request.as_bytes())
         .and_then(|_| stream.flush())
-        .map_err(|error| format!("failed to send bind request: {error}"))?;
+        .map_err(|error| Error::Target(format!("failed to send bind request: {error}")))?;
     let mut response = String::new();
     let bytes = crate::router::read_bounded_line(
         reader,
@@ -502,39 +515,43 @@ pub(crate) fn bind_session(
     )
     .map_err(|error| {
         if is_timeout_error(&error) {
-            format!(
+            Error::Busy(format!(
                 "{DAEMON_BUSY_PREFIX}: bind not acknowledged within {}s; retry shortly (raise CHROME_DEVTOOLS_BIND_TIMEOUT_SECS to wait longer)",
                 timeout.as_secs()
-            )
+            ))
         } else {
-            format!("failed to read bind response: {error}")
+            Error::Target(format!("failed to read bind response: {error}"))
         }
     })?;
     if bytes == 0 {
-        return Err("daemon closed connection before bind response".to_string());
+        return Err(Error::Target(
+            "daemon closed connection before bind response".to_string(),
+        ));
     }
     let response = response.trim_end_matches(['\r', '\n']);
     if let Some(message) = crate::router::decode_control_error(response) {
         if message.starts_with("unknown session") {
-            return Err(format!(
+            return Err(Error::Target(format!(
                 "{message}; mint a new one: chrome-devtools session create-session --profile {profile_name}"
-            ));
+            )));
         }
         if message.starts_with("session in use") {
-            return Err(format!(
+            return Err(Error::Target(format!(
                 "{message}; another invocation is bound to this session, wait for it or mint a separate one: chrome-devtools session create-session --profile {profile_name}"
-            ));
+            )));
         }
-        return Err(message);
+        return Err(Error::Target(message));
     }
     if !response.starts_with("bound=") {
-        return Err(format!("unexpected bind response: {response}"));
+        return Err(Error::Target(format!(
+            "unexpected bind response: {response}"
+        )));
     }
     let _ = stream.set_read_timeout(None);
     Ok(())
 }
 
-pub(crate) fn list_mcp_tools_via_daemon(profile: &Profile) -> Result<String, String> {
+pub(crate) fn list_mcp_tools_via_daemon(profile: &Profile) -> Result<String> {
     ensure_daemon(profile)?;
     let request = format!(
         "{}\n{}\n{}\n",
@@ -548,17 +565,21 @@ pub(crate) fn list_mcp_tools_via_daemon(profile: &Profile) -> Result<String, Str
         .rev()
         .find(|line| extract_jsonrpc_id(line) == Some(2))
         .map(str::to_string)
-        .ok_or_else(|| format!("daemon returned no tools/list response: {response}"))
+        .ok_or_else(|| {
+            Error::Target(format!(
+                "daemon returned no tools/list response: {response}"
+            ))
+        })
 }
 
-pub(crate) fn ensure_daemon(profile: &Profile) -> Result<(), String> {
+pub(crate) fn ensure_daemon(profile: &Profile) -> Result<()> {
     if daemon_socket_path(profile)?.exists() {
         match send_daemon_control(profile, "status") {
             Ok(response) if response.contains("daemon=ready") => {
                 warn_on_version_mismatch(profile, &response);
                 return Ok(());
             }
-            Err(error) if error.starts_with(DAEMON_BUSY_PREFIX) => return Ok(()),
+            Err(Error::Busy(_)) => return Ok(()),
             _ => {}
         }
     }
@@ -587,14 +608,14 @@ pub(crate) fn parse_status_field<'a>(response: &'a str, prefix: &str) -> Option<
         .find_map(|part| part.strip_prefix(prefix))
 }
 
-pub(crate) fn is_daemon_ready(profile: &Profile) -> Result<bool, String> {
+pub(crate) fn is_daemon_ready(profile: &Profile) -> Result<bool> {
     let socket_path = daemon_socket_path(profile)?;
     if !socket_path.exists() {
         return Ok(false);
     }
     match send_daemon_control(profile, "status") {
         Ok(response) => Ok(response.contains("daemon=ready")),
-        Err(error) if error.starts_with(DAEMON_BUSY_PREFIX) => Ok(true),
+        Err(Error::Busy(_)) => Ok(true),
         Err(_) => Ok(false),
     }
 }
@@ -604,7 +625,7 @@ pub(crate) enum DaemonStop {
     Refused(String),
 }
 
-pub(crate) fn stop_daemon(profile: &Profile, force: bool) -> Result<DaemonStop, String> {
+pub(crate) fn stop_daemon(profile: &Profile, force: bool) -> Result<DaemonStop> {
     if is_daemon_ready(profile)? {
         let command = if force { "stop force" } else { "stop" };
         let response = send_daemon_control(profile, command)?;
@@ -630,7 +651,7 @@ pub(crate) fn stop_daemon(profile: &Profile, force: bool) -> Result<DaemonStop, 
     Ok(DaemonStop::Stopped)
 }
 
-pub(crate) fn wait_for_daemon_stop(profile: &Profile, timeout: Duration) -> Result<(), String> {
+pub(crate) fn wait_for_daemon_stop(profile: &Profile, timeout: Duration) -> Result<()> {
     let started = Instant::now();
     while started.elapsed() < timeout {
         if !is_daemon_ready(profile)? {
@@ -638,10 +659,10 @@ pub(crate) fn wait_for_daemon_stop(profile: &Profile, timeout: Duration) -> Resu
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Err(format!(
+    Err(Error::Target(format!(
         "daemon did not stop within {} seconds",
         timeout.as_secs()
-    ))
+    )))
 }
 
 pub(crate) const DAEMON_BUSY_PREFIX: &str = "daemon busy";
@@ -671,34 +692,40 @@ pub(crate) fn is_timeout_error(error: &std::io::Error) -> bool {
     )
 }
 
-pub(crate) fn send_daemon_control(profile: &Profile, command: &str) -> Result<String, String> {
+pub(crate) fn send_daemon_control(profile: &Profile, command: &str) -> Result<String> {
     send_daemon_request(profile, &format!("__chrome_devtools_daemon__:{command}\n"))
 }
 
-pub(crate) fn send_daemon_request(profile: &Profile, request: &str) -> Result<String, String> {
+pub(crate) fn send_daemon_request(profile: &Profile, request: &str) -> Result<String> {
     let socket_path = daemon_socket_path(profile)?;
-    let mut stream = UnixStream::connect(&socket_path)
-        .map_err(|error| format!("failed to connect {}: {error}", socket_path.display()))?;
+    let mut stream = UnixStream::connect(&socket_path).map_err(|error| {
+        Error::Target(format!(
+            "failed to connect {}: {error}",
+            socket_path.display()
+        ))
+    })?;
     let timeout = control_timeout();
     let _ = stream.set_read_timeout(Some(timeout));
     stream
         .write_all(request.as_bytes())
         .and_then(|_| stream.shutdown(Shutdown::Write))
-        .map_err(|error| format!("failed to send daemon request: {error}"))?;
+        .map_err(|error| Error::Target(format!("failed to send daemon request: {error}")))?;
     let mut response = String::new();
     let max_bytes = crate::router::MAX_DAEMON_CLIENT_LINE_BYTES;
     match std::io::Read::take(&mut stream, (max_bytes as u64).saturating_add(1))
         .read_to_string(&mut response)
     {
-        Ok(bytes) if bytes > max_bytes => Err(format!(
+        Ok(bytes) if bytes > max_bytes => Err(Error::Target(format!(
             "failed to read daemon response: response exceeds maximum size of {max_bytes} bytes"
-        )),
+        ))),
         Ok(_) => Ok(response),
-        Err(error) if is_timeout_error(&error) => Err(format!(
+        Err(error) if is_timeout_error(&error) => Err(Error::Busy(format!(
             "{DAEMON_BUSY_PREFIX}: no response within {}s; another client is likely using the daemon, retry shortly (raise CHROME_DEVTOOLS_CONTROL_TIMEOUT_SECS to wait longer)",
             timeout.as_secs()
-        )),
-        Err(error) => Err(format!("failed to read daemon response: {error}")),
+        ))),
+        Err(error) => Err(Error::Target(format!(
+            "failed to read daemon response: {error}"
+        ))),
     }
 }
 
@@ -733,17 +760,17 @@ pub(crate) fn chrome_extra_args(raw: Option<&str>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-fn open_chrome_log(profile: &Profile) -> Result<fs::File, String> {
+fn open_chrome_log(profile: &Profile) -> Result<fs::File> {
     let _ = ensure_daemon_dir()?;
     let path = chrome_log_path(profile)?;
     if path.exists() {
         let previous = path.with_extension("log.1");
         fs::rename(&path, &previous).map_err(|error| {
-            format!(
+            Error::Other(format!(
                 "failed to rotate {} to {}: {error}",
                 path.display(),
                 previous.display()
-            )
+            ))
         })?;
     }
     open_private_append(&path)
@@ -795,17 +822,17 @@ fn own_scope_command_in_caller_dir(program: &Path, profile_name: &str, role: &st
     command
 }
 
-pub(crate) fn profile_wayland_display(profile: &Profile) -> Result<Option<PathBuf>, String> {
+pub(crate) fn profile_wayland_display(profile: &Profile) -> Result<Option<PathBuf>> {
     let Some(raw) = profile.wayland_display.as_deref() else {
         return Ok(None);
     };
     let path = expand_home(raw)?;
     if !path.exists() {
-        return Err(format!(
-            "wayland_display {} of profile {} does not exist; the systemd user unit sellaite-chrome-desktop must be running (systemctl --user start sellaite-chrome-desktop), or change wayland_display in ~/{CONFIG_RELATIVE_PATH}",
+        return Err(Error::Target(format!(
+            "wayland_display {} of profile {} does not exist; the Wayland compositor that owns the socket must be running; start it, or change wayland_display in ~/{CONFIG_RELATIVE_PATH}",
             path.display(),
             profile.name
-        ));
+        )));
     }
     Ok(Some(path))
 }
@@ -819,7 +846,7 @@ pub(crate) fn apply_wayland_display(command: &mut Command, wayland_display: Opti
     }
 }
 
-pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, String> {
+pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>> {
     if let Some(port) = read_runtime_port(profile) {
         if is_devtools_ready(port) {
             return Ok(Some(port));
@@ -838,14 +865,11 @@ pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>, Str
 
 /// Starts Chrome for the profile unless one already answers, in the profile's default display
 /// mode (see default_display_mode_for).
-pub(crate) fn ensure_chrome(profile: &Profile) -> Result<u16, String> {
+pub(crate) fn ensure_chrome(profile: &Profile) -> Result<u16> {
     ensure_chrome_with_display(profile, default_display_mode_for(profile)?)
 }
 
-pub(crate) fn ensure_chrome_with_display(
-    profile: &Profile,
-    mode: DisplayMode,
-) -> Result<u16, String> {
+pub(crate) fn ensure_chrome_with_display(profile: &Profile, mode: DisplayMode) -> Result<u16> {
     if let Some(port) = reusable_chrome_port(profile)? {
         return Ok(port);
     }
@@ -853,7 +877,7 @@ pub(crate) fn ensure_chrome_with_display(
     launch_chrome(profile, &target)
 }
 
-pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<u16, String> {
+pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<u16> {
     let port = pick_free_port()?;
     let user_data_dir = expand_home(&profile.user_data_dir)?;
     if profile
@@ -871,12 +895,13 @@ pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<
     let log = open_chrome_log(profile)?;
     let log_for_stderr = log
         .try_clone()
-        .map_err(|error| format!("failed to clone Chrome log handle: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to clone Chrome log handle: {error}")))?;
 
     let mut command = match target {
         LaunchTarget::OnDemandSellaite(_) => {
-            let current_exe = env::current_exe()
-                .map_err(|error| format!("failed to locate current executable: {error}"))?;
+            let current_exe = env::current_exe().map_err(|error| {
+                Error::Other(format!("failed to locate current executable: {error}"))
+            })?;
             let mut command = own_scope_command(&current_exe, &profile.name, "chrome");
             command
                 .arg("daemon")
@@ -907,10 +932,10 @@ pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<
         .stderr(Stdio::from(log_for_stderr))
         .spawn()
         .map_err(|error| match target {
-            LaunchTarget::OnDemandSellaite(_) => {
-                format!("failed to start the sellaite Chrome supervisor: {error}")
-            }
-            _ => format!("failed to start Chrome: {error}"),
+            LaunchTarget::OnDemandSellaite(_) => Error::Target(format!(
+                "failed to start the sellaite Chrome supervisor: {error}"
+            )),
+            _ => Error::Target(format!("failed to start Chrome: {error}")),
         })?;
 
     let supervised = matches!(target, LaunchTarget::OnDemandSellaite(_));
@@ -923,11 +948,11 @@ pub(crate) fn launch_chrome(profile: &Profile, target: &LaunchTarget) -> Result<
             let _ = child.wait();
         });
         let log_path = chrome_log_path(profile)?;
-        return Err(format!(
+        return Err(Error::Target(format!(
             "{reason}; Chrome log {}:\n{}",
             log_path.display(),
             log_tail(&log_path, 20)
-        ));
+        )));
     }
     // Reap the child when it exits, so a long-lived daemon keeps no zombie.
     thread::spawn(move || {
@@ -946,7 +971,7 @@ fn wait_for_chrome_start(
     child: &mut Child,
     supervised: bool,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<()> {
     let started = Instant::now();
     while started.elapsed() < timeout {
         if is_devtools_ready(port) {
@@ -954,22 +979,22 @@ fn wait_for_chrome_start(
         }
         if let Ok(Some(status)) = child.try_wait() {
             if supervised {
-                return Err(format!(
+                return Err(Error::Target(format!(
                     "the sellaite Chrome supervisor exited with {status} before Chrome DevTools became ready on port {port}"
-                ));
+                )));
             }
             if !status.success() {
-                return Err(format!(
+                return Err(Error::Target(format!(
                     "Chrome exited with {status} before DevTools became ready on port {port}"
-                ));
+                )));
             }
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Err(format!(
+    Err(Error::Target(format!(
         "Chrome DevTools did not become ready on port {port} within {} seconds",
         timeout.as_secs()
-    ))
+    )))
 }
 
 pub(crate) fn log_tail(path: &Path, lines: usize) -> String {
@@ -978,84 +1003,87 @@ pub(crate) fn log_tail(path: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-pub(crate) fn exec_mcp(profile: &Profile) -> Result<(), String> {
+pub(crate) fn exec_mcp(profile: &Profile) -> Result<()> {
     let status = mcp_command(profile)?
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .map_err(|error| format!("failed to run chrome-devtools-mcp: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to run chrome-devtools-mcp: {error}")))?;
 
     if status.success() {
         Ok(())
     } else {
-        Err(format!("chrome-devtools-mcp exited with {status}"))
+        Err(Error::Target(format!(
+            "chrome-devtools-mcp exited with {status}"
+        )))
     }
 }
 
-pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String, String> {
+pub(crate) fn list_mcp_tools(profile: &Profile) -> Result<String> {
     let mut child = mcp_command(profile)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|error| format!("failed to run chrome-devtools-mcp: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to run chrome-devtools-mcp: {error}")))?;
 
-    let result = (|| {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "failed to open chrome-devtools-mcp stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "failed to open chrome-devtools-mcp stdout".to_string())?;
-        let mut reader = BufReader::new(stdout);
+    let result =
+        (|| {
+            let mut stdin = child.stdin.take().ok_or_else(|| {
+                Error::Other("failed to open chrome-devtools-mcp stdin".to_string())
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                Error::Other("failed to open chrome-devtools-mcp stdout".to_string())
+            })?;
+            let mut reader = BufReader::new(stdout);
 
-        write_json_line(&mut stdin, &mcp_initialize_request("chrome-devtools"))?;
-        read_response(&mut reader, &mut stdin, 1)?;
+            write_json_line(&mut stdin, &mcp_initialize_request("chrome-devtools"))?;
+            read_response(&mut reader, &mut stdin, 1)?;
 
-        write_json_line(
-            &mut stdin,
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
-        )?;
-        write_json_line(
-            &mut stdin,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
-        )?;
+            write_json_line(
+                &mut stdin,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+            )?;
+            write_json_line(
+                &mut stdin,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            )?;
 
-        read_response(&mut reader, &mut stdin, 2)
-    })();
+            read_response(&mut reader, &mut stdin, 2)
+        })();
     terminate_child(&mut child);
-    result
+    result.map_err(Error::Target)
 }
 
 pub(crate) const DEFAULT_MCP_VERSION: &str = "1.17.0";
 
-pub(crate) fn validate_mcp_max_old_space_mb(raw: Option<&str>) -> Result<u64, String> {
+pub(crate) fn validate_mcp_max_old_space_mb(raw: Option<&str>) -> Result<u64> {
     let Some(raw) = raw else {
         return Ok(2048);
     };
     raw.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(|| {
-        format!("invalid CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB {raw:?}; expected a positive integer")
+        Error::Parameter(format!(
+            "invalid CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB {raw:?}; expected a positive integer"
+        ))
     })
 }
 
-pub(crate) fn validate_mcp_version(raw: Option<&str>) -> Result<String, String> {
+pub(crate) fn validate_mcp_version(raw: Option<&str>) -> Result<String> {
     let value = raw.unwrap_or(DEFAULT_MCP_VERSION);
     if value.is_empty()
         || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err(format!(
+        return Err(Error::Parameter(format!(
             "invalid CHROME_DEVTOOLS_MCP_VERSION {value:?}; expected characters in [A-Za-z0-9._-]"
-        ));
+        )));
     }
     Ok(value.to_string())
 }
 
-pub(crate) fn daemon_mcp_command(profile: &Profile) -> Result<Command, String> {
+pub(crate) fn daemon_mcp_command(profile: &Profile) -> Result<Command> {
     let mut command = mcp_command(profile)?;
     command
         .arg("--pageIdRouting")
@@ -1063,7 +1091,7 @@ pub(crate) fn daemon_mcp_command(profile: &Profile) -> Result<Command, String> {
     Ok(command)
 }
 
-pub(crate) fn mcp_command(profile: &Profile) -> Result<Command, String> {
+pub(crate) fn mcp_command(profile: &Profile) -> Result<Command> {
     let mut command = if let Ok(program) = env::var("CHROME_DEVTOOLS_MCP_COMMAND") {
         Command::new(program)
     } else {
@@ -1084,10 +1112,10 @@ pub(crate) fn mcp_command(profile: &Profile) -> Result<Command, String> {
     };
     command.env("NODE_OPTIONS", merged);
     let port = current_port(profile).ok_or_else(|| {
-        format!(
+        Error::Target(format!(
             "missing DevTools runtime port for profile {}; run ensure_chrome before starting MCP",
             profile.name
-        )
+        ))
     })?;
     command
         .arg("--browser-url")
@@ -1169,7 +1197,7 @@ pub(crate) fn extract_remote_debugging_port(cmdline: &str) -> Option<u16> {
     rest[..end].parse().ok()
 }
 
-pub(crate) fn stop_profile(profile: &Profile) -> Result<bool, String> {
+pub(crate) fn stop_profile(profile: &Profile) -> Result<bool> {
     let user_data_dir = expand_home(&profile.user_data_dir)?;
     let pattern = user_data_dir_pkill_pattern(&user_data_dir);
 
@@ -1178,12 +1206,12 @@ pub(crate) fn stop_profile(profile: &Profile) -> Result<bool, String> {
         .arg("--")
         .arg(&pattern)
         .status()
-        .map_err(|error| format!("failed to run pkill: {error}"))?;
+        .map_err(|error| Error::Other(format!("failed to run pkill: {error}")))?;
 
     match status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(format!("pkill exited with {status}")),
+        _ => Err(Error::Other(format!("pkill exited with {status}"))),
     }
 }
 

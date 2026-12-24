@@ -2,6 +2,8 @@
   lib,
   rustPlatform,
   makeWrapper,
+  procps,
+  stdenv,
   runtimePackages,
   chromeDevtoolsMcp,
 }:
@@ -21,7 +23,10 @@ rustPlatform.buildRustPackage {
     patchShebangs tests/fixtures
   '';
 
-  cargoTestFlags = [ "--bins" ];
+  # The integration tests drive the daemon with fake Chrome, MCP and sellaite processes, which only
+  # the Linux build sandbox supports.
+  cargoTestFlags = lib.optionals stdenv.hostPlatform.isDarwin [ "--bins" ];
+  nativeCheckInputs = lib.optionals stdenv.hostPlatform.isLinux [ procps ];
   nativeBuildInputs = [ makeWrapper ];
 
   postInstall = ''

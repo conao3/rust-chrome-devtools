@@ -77,7 +77,7 @@ For each `tools/call` request, the router looks at `params.name`:
 | `new_page` | Open a default-context page, record the new page id for the session, and return the updated page list. |
 | `select_page` | Update the daemon's session-to-page mapping. The upstream selected page is left as diagnostic state. |
 | `list_pages` | Return page data with the daemon's session page marked as the session target. |
-| `close_page` | Close the caller session's page. A later policy may accept an explicit page id. |
+| `close_page` | Close the caller session's page, or the page of an explicit `pageId`. A page that belongs to another session is refused at the router with an `isError: true` result. A page belongs to the session that opened it; a page no session opened belongs to every session that selected it. `close_page_quiet` follows the same rule. |
 | Extension and profile-level tools | Run under an explicit policy because they target profile-level state. |
 
 The router should keep `tools/list` client-friendly. If the daemon starts MCP with `--pageIdRouting`, upstream `tools/list` marks `pageId` as required on many tools. The daemon should remove `pageId` from the schema it returns to clients and keep `pageId` injection as an internal detail.
@@ -199,7 +199,6 @@ Acceptance checks:
 ## Open questions
 
 - Whether a single session should eventually own multiple pages instead of `new_page` replacing the session's active page binding.
-- Whether `close_page` with an explicit `pageId` belonging to another active session should be rejected at the router boundary.
 - Whether profile-level tools should require an exclusive profile lock mode.
 
 ## Operational rule for agents

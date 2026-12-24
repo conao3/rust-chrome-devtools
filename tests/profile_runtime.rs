@@ -170,9 +170,60 @@ fn profile_arguments_distinguish_malformed_names_from_unknown_names() {
     }
     env.config("[[profiles]]\nname = \"../invalid\"\n");
     let result = env.run(&["profile", "list-profiles"]);
-    assert_eq!(result.status.code(), Some(255));
+    assert_eq!(result.status.code(), Some(252));
     assert!(String::from_utf8_lossy(&result.stderr).contains("line 2: invalid profile name"));
     assert!(!env.0.join(".cache").exists());
+}
+
+#[test]
+fn exit_codes_separate_configuration_mistakes_from_target_failures() {
+    let env = Sandbox::new();
+    let check = |command: &mut Command, code: i32, expected: &str| {
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    let start = ["daemon", "start-daemon", "--profile", "default"];
+
+    env.config("[[profiles]]\nname = \"default\"\nport = 9222\n");
+    check(
+        env.cli().args(["profile", "list-profiles"]),
+        252,
+        "line 3: unknown field `port`",
+    );
+
+    env.config(CONFIG);
+    check(
+        env.cli()
+            .args(start)
+            .env("CHROME_DEVTOOLS_DISPLAY", "sideways"),
+        252,
+        "is not a display mode",
+    );
+    check(
+        env.cli()
+            .args(["profile", "list-profiles"])
+            .env_remove("HOME"),
+        252,
+        "HOME is not set",
+    );
+    check(env.cli().args(DIRECT), 254, "failed to start Chrome");
+
+    write(
+        &env.lock_file(),
+        &format!("pid={}\nprofile=default\n", std::process::id()),
+    );
+    check(env.cli().args(DIRECT), 254, "profile default is locked");
+
+    env.config("[[profiles]]\nname = 'default'\nwayland_display = '/nonexistent/wayland-1'\n");
+    check(env.cli().args(start), 254, "does not exist");
+
+    // A file where a directory belongs is a failure of the local system.
+    fs::remove_dir_all(env.0.join(".cache")).unwrap();
+    write(&env.0.join(".cache"), "");
+    env.config(CONFIG);
+    check(env.cli().args(start), 255, "failed to create");
 }
 
 #[test]

@@ -2,9 +2,21 @@
 name = "chrome-devtools"
 version = "2.13.1"
 edition = "2021"
+rust-version = "1.89"
 description = "Profile-aware CLI for running Chrome DevTools MCP with isolated Chrome user data directories"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-chrome-devtools"
+readme = "README.md"
+keywords = ["chrome", "devtools", "mcp", "browser", "automation"]
+categories = ["command-line-utilities", "development-tools", "web-programming"]
+include = [
+    "/src/**",
+    "/nix/mcp-tool-queues.json",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+]
 
 [[bin]]
 name = "chrome-devtools"
@@ -13,6 +25,21 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 unicode-width = "0.2.3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# Panics keep unwinding: the daemon's guards release sessions and counters while a thread unwinds.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
