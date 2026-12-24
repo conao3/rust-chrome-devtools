@@ -270,7 +270,7 @@ Inspect offline runtime records (`DaemonPid`, `ProfileLock`, `DevToolsPort`, `Da
 chrome-devtools profile doctor --profile work
 ```
 
-`Respawns` counts daemon-managed MCP respawns. After a respawn, mint a new session. `ChromePort` is the DevTools port of the profile's Chrome (also in `profile get-profile-status` as `Port`).
+`Respawns` counts daemon-managed MCP respawns. After a respawn, mint a new session. `LastEvent` with `event=recycle` is a planned MCP replacement that keeps every session and is not counted in `Respawns`. `ChromePort` is the DevTools port of the profile's Chrome (also in `profile get-profile-status` as `Port`).
 
 Stop the profile daemon (refused while sessions are active; `--force` overrides):
 
@@ -302,7 +302,7 @@ chrome-devtools profile stop-profile --profile work
 - If the CLI warns about a daemon version mismatch, the daemon predates the installed CLI. Behavior fixes in the daemon only apply after it restarts; `daemon stop-daemon` (without `--force`) is safe once `Sessions` is 0.
 - If `daemon get-daemon-status` shows `Respawns` increased, mint a new session before continuing browser work.
 - The daemon runs `chrome-devtools-mcp` pinned to 1.17.0 (the Nix package sets `CHROME_DEVTOOLS_MCP_COMMAND` to its own build of that version, which adds the `page_id_for_target` tool the daemon uses to open a session's tab without waiting for other sessions; README "Concurrency") and starts it with `--pageIdRouting`; set `CHROME_DEVTOOLS_MCP_VERSION` (e.g. `latest`) before `daemon start-daemon` to override. Up to 1.7.0 that flag is named `--experimentalPageIdRouting`, so those versions log `Unknown arguments` and fall back to their own default for page id routing.
-- The daemon-owned `chrome-devtools-mcp` Node heap defaults to 2048 MB; set `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB` before `daemon start-daemon` for heavier trace runs.
+- The daemon-owned `chrome-devtools-mcp` Node heap defaults to 2048 MB; set `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB` before `daemon start-daemon` for heavier trace runs. On Linux the daemon replaces an MCP process that reached `CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB` (default 1024, `0` turns it off) while no session owns a tab, so close sessions you no longer use.
 - If `fill` or `click` fails with a stale or foreign uid token, take a fresh snapshot in the same session and use the new token.
 - If the page is not the expected page, run an `evaluate_script` step that returns `window.location.href` and verify before acting.
 - If the profile's Chrome is not running, `mcp forward-requests` / `mcp run-batch` / `mcp list-tools` will start it on first use.

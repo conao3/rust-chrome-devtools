@@ -123,7 +123,7 @@ npx skills add ./rust-chrome-devtools
 - MCP JSON-RPC input and output are routed through one long-lived per-profile daemon by default.
 - Client-side Chrome DevTools MCP server registration is not required for this workflow.
 - Daemon-routed snapshot `uid` values are session uid tokens. Keep `take_snapshot -> click/fill` on the same daemon session.
-- The daemon owns one `chrome-devtools-mcp` process per profile, so multiple CLI invocations do not create competing MCP processes for the same Chrome profile. If Chrome's DevTools endpoint or MCP probe fails, the daemon respawns MCP and drops in-memory sessions so clients can mint fresh ones.
+- The daemon owns one `chrome-devtools-mcp` process per profile, so multiple CLI invocations do not create competing MCP processes for the same Chrome profile. If Chrome's DevTools endpoint or MCP probe fails, the daemon respawns MCP and drops in-memory sessions so clients can mint fresh ones. `chrome-devtools-mcp` grows with the pages it watches, so on Linux the daemon also replaces a grown process while no session owns a tab, which drops no session (`CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB`).
 - The daemon accepts control commands independently of MCP forwarding, so `session create-session`, `session list-sessions`, `session close-session`, `daemon get-daemon-status`, and `daemon stop-daemon` respond while clients are bound.
 - The daemon rewrites client JSON-RPC ids internally and restores the original id in responses, including string ids.
 - The daemon sends the requests of all sessions to MCP at the same time; see Concurrency.
@@ -161,6 +161,7 @@ Environment overrides:
 - `CHROME_DEVTOOLS_MCP_COMMAND`: executable path or command for `chrome-devtools-mcp` (set automatically by the Nix wrapper; overrides `npx`).
 - `CHROME_DEVTOOLS_MCP_VERSION`: `chrome-devtools-mcp` npm version passed to `npx` when `CHROME_DEVTOOLS_MCP_COMMAND` is unset (`[A-Za-z0-9._-]`). Default: `1.17.0`.
 - `CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB`: positive integer Node heap limit in MiB for the `chrome-devtools-mcp` process. Default: `2048`.
+- `CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB`: resident size in MiB at which the daemon replaces the `chrome-devtools-mcp` process while no request runs and no session owns a tab. Sessions without a tab are kept. `0` turns it off. Linux only. Default: `1024`.
 - `CHROME_DEVTOOLS_MCP_REQUEST_TIMEOUT_SECS`: per-request timeout in seconds for standard MCP tools once admitted by the queue gate. Default: `120`.
 - `CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS`: per-request timeout in seconds for heavy tools (`take_snapshot`, `take_screenshot`, `performance_*`). Default: `300`.
 - `CHROME_DEVTOOLS_MCP_PROBE_TIMEOUT_SECS`: timeout in seconds for `tools/list` schema and post-timeout liveness probes. Default: `10`.

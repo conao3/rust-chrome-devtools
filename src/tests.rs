@@ -2482,6 +2482,21 @@ fn daemon_bind_order_cleans_up_on_failure_and_mcp_command_returns_err_without_po
 }
 
 #[test]
+fn a_planned_recycle_is_the_last_event_but_not_a_respawn() {
+    let health = "ts=1 event=respawn reason=mcp exited\nts=2 event=recycle reason=mcp resident size 1100 MiB reached 1024 MiB\n";
+    let (last, abnormal, respawns) = crate::daemon::parse_daemon_health(health).unwrap();
+    assert!(last.starts_with("ts=2 event=recycle "), "{last}");
+    assert_eq!((abnormal, respawns), (0, 1));
+}
+
+#[test]
+fn vm_rss_is_read_in_mebibytes() {
+    let status = "Name:\tnode\nVmHWM:\t 9999999 kB\nVmRSS:\t 1048576 kB\nThreads:\t11\n";
+    assert_eq!(crate::router::parse_vm_rss_mb(status), Some(1024));
+    assert_eq!(crate::router::parse_vm_rss_mb("Name:\tkthreadd\n"), None);
+}
+
+#[test]
 fn fatal_daemon_error_records_abnormal_exit_and_health_tokens_match_exact_fields() {
     use crate::config::Profile;
     use crate::daemon::{

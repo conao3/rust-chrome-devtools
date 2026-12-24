@@ -2,7 +2,7 @@ use crate::cdp;
 use crate::config::Profile;
 use crate::daemon::{
     current_port, daemon_mcp_command, ensure_chrome, initialize_daemon_mcp, is_devtools_ready,
-    record_daemon_respawn, terminate_child,
+    record_daemon_recycle, record_daemon_respawn, terminate_child,
 };
 use crate::mcp::{self, McpConnection};
 use crate::tool_filter::{
@@ -81,6 +81,9 @@ pub(crate) const PAGELESS_SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 
 const REMOVED_SESSION_HISTORY: usize = 256;
 
 pub(crate) const SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(60);
+/// Half of the default Node heap limit, so an MCP that keeps growing is replaced while the profile
+/// is quiet instead of running out of heap during a request.
+pub(crate) const MCP_RECYCLE_RSS_MB: u64 = 1024;
 
 pub(crate) const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -200,6 +203,31 @@ pub(crate) fn session_reaper_interval() -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(SESSION_REAPER_INTERVAL)
+}
+
+/// The MCP resident size in MiB above which a quiet daemon replaces the process. 0 turns it off.
+pub(crate) fn mcp_recycle_rss_mb() -> u64 {
+    env::var("CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(MCP_RECYCLE_RSS_MB)
+}
+
+pub(crate) fn parse_vm_rss_mb(status: &str) -> Option<u64> {
+    let kib = status.lines().find_map(|line| {
+        line.strip_prefix("VmRSS:")?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })?;
+    Some(kib / 1024)
+}
+
+/// The resident size of a process in MiB, or `None` where `/proc` does not exist.
+fn process_rss_mb(pid: u32) -> Option<u64> {
+    parse_vm_rss_mb(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
 }
 
 pub(crate) fn upload_file_cdp_fallback_enabled() -> bool {
@@ -915,6 +943,43 @@ impl RouterShared {
         Ok(())
     }
 
+    /// Replaces an MCP process that grew to `limit_mb` while nothing depends on it: no request is
+    /// running and no session owns a tab, so no MCP page id is held anywhere. Sessions without a
+    /// tab hold no MCP state and stay. Requests count as in flight before they take the runtime
+    /// lock, so one that arrives during the replacement waits for it and uses the new process.
+    fn recycle_grown_mcp(&self, limit_mb: u64) -> Result<(), String> {
+        if limit_mb == 0 {
+            return Ok(());
+        }
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| "MCP runtime lock poisoned".to_string())?;
+        let Some(rss_mb) = process_rss_mb(runtime.child.id()).filter(|rss| *rss >= limit_mb) else {
+            return Ok(());
+        };
+        if self.in_flight.load(Ordering::SeqCst) > 0 || !is_devtools_ready(runtime.port) {
+            return Ok(());
+        }
+        let owns_tab = self
+            .sessions
+            .0
+            .lock()
+            .map_err(|_| "session registry poisoned".to_string())?
+            .sessions
+            .values()
+            .any(|session| session.page_id.is_some());
+        if owns_tab {
+            return Ok(());
+        }
+        let generation = runtime.connection.generation() + 1;
+        *runtime = start_mcp_runtime(&self.profile, generation)?;
+        let reason = format!("mcp resident size {rss_mb} MiB reached {limit_mb} MiB");
+        eprintln!("mcp_recycled {reason}");
+        record_daemon_recycle(&self.profile, &reason);
+        Ok(())
+    }
+
     /// `client_gone` turns true when the client disconnects while the request runs.
     fn forward(
         &self,
@@ -1197,6 +1262,13 @@ impl RouterHandle {
     /// Restarts Chrome and the MCP process when Chrome is gone, and answers the Chrome port.
     pub(crate) fn ensure_ready(&self) -> Result<u16, String> {
         self.shared.connection().map(|(_, port)| port)
+    }
+
+    /// Called while the profile is quiet; see `RouterShared::recycle_grown_mcp`.
+    pub(crate) fn recycle_grown_mcp(&self) {
+        if let Err(error) = self.shared.recycle_grown_mcp(mcp_recycle_rss_mb()) {
+            eprintln!("warning: failed to recycle MCP: {error}");
+        }
     }
 
     pub(crate) fn requests_in_flight(&self) -> usize {

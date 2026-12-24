@@ -92,12 +92,21 @@ pub(crate) fn record_daemon_exit(profile: &Profile, result: &Result<(), String>)
 }
 
 pub(crate) fn record_daemon_respawn(profile: &Profile, reason: &str) {
+    record_daemon_event(profile, "respawn", reason);
+}
+
+/// A planned MCP replacement. It has its own event name because `Respawns` counts failures.
+pub(crate) fn record_daemon_recycle(profile: &Profile, reason: &str) {
+    record_daemon_event(profile, "recycle", reason);
+}
+
+fn record_daemon_event(profile: &Profile, event: &str, reason: &str) {
     let Ok(path) = daemon_health_path(profile) else {
         return;
     };
     let now = unix_secs(SystemTime::now());
     let line = format!(
-        "ts={now} event=respawn reason={}\n",
+        "ts={now} event={event} reason={}\n",
         reason.replace('\n', " ")
     );
     let _ = ensure_daemon_dir();
@@ -284,6 +293,7 @@ pub(crate) fn run_daemon(profile: &Profile) -> Result<(), String> {
                     .unwrap_or_default()
             };
             let _ = router_for_reaper.close_pages(cleanup);
+            router_for_reaper.recycle_grown_mcp();
         }
     });
 

@@ -3713,6 +3713,88 @@ fn devtools_port_change_respawns_mcp_and_drops_sessions() {
     assert_eq!(status["Respawns"], 1, "status: {status}");
 }
 
+#[cfg(target_os = "linux")]
+fn recycles(env: &TestEnv) -> usize {
+    fs::read_to_string(
+        env.home
+            .join(".cache/chrome-devtools/daemons/default.health"),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter(|line| line.contains(" event=recycle "))
+    .count()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_recycles(env: &TestEnv, expected: usize) {
+    let started = Instant::now();
+    while recycles(env) < expected {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "expected {expected} recycles, got {}; stderr: {}",
+            recycles(env),
+            daemon_stderr(env)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn grown_mcp_is_recycled_only_while_no_session_owns_a_tab() {
+    let mut env = TestEnv::new_with_reaper("recycle", None, Some(50));
+    env.extra_env.push((
+        "CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB".to_string(),
+        "1".to_string(),
+    ));
+    env.start_daemon();
+    let session = env.create_session();
+    wait_for_recycles(&env, recycles(&env) + 2);
+    assert!(env.session_ids().contains(&session));
+
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    let first = tool_call(
+        &mut stream,
+        170,
+        "list_console_messages",
+        serde_json::json!({}),
+    );
+    assert!(content_text(&first).contains("ok page="), "{first}");
+    let with_tab = recycles(&env);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(recycles(&env), with_tab, "recycled under a session's tab");
+    let second = tool_call(
+        &mut stream,
+        171,
+        "list_console_messages",
+        serde_json::json!({}),
+    );
+    assert_eq!(content_text(&second), content_text(&first));
+
+    drop(stream);
+    env.wait_session(&session, |state| state["Owned"] == false);
+    env.close_session(&session);
+    wait_for_recycles(&env, with_tab + 1);
+    let status = env.daemon_status();
+    assert_eq!(status["Respawns"], 0, "status: {status}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn mcp_recycling_can_be_turned_off_and_keeps_a_small_mcp() {
+    for (tag, limit) in [("norecycle", "0"), ("smallmcp", "100000")] {
+        let mut env = TestEnv::new_with_reaper(tag, None, Some(50));
+        env.extra_env.push((
+            "CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB".to_string(),
+            limit.to_string(),
+        ));
+        env.start_daemon();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(recycles(&env), 0, "limit {limit}: {}", daemon_stderr(&env));
+    }
+}
+
 #[test]
 fn respawn_closes_daemon_created_pages() {
     let mut env = TestEnv::new_with_persistent_mcp("orphan");
