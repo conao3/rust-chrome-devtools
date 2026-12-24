@@ -3744,7 +3744,7 @@ fn wait_for_recycles(env: &TestEnv, expected: usize) {
 fn grown_mcp_is_recycled_only_while_no_session_owns_a_tab() {
     let mut env = TestEnv::new_with_reaper("recycle", None, Some(50));
     env.extra_env.push((
-        "CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB".to_string(),
+        "CHROME_DEVTOOLS_MCP_RECYCLE_MB".to_string(),
         "1".to_string(),
     ));
     env.start_daemon();
@@ -3754,6 +3754,22 @@ fn grown_mcp_is_recycled_only_while_no_session_owns_a_tab() {
 
     let mut stream = env.connect();
     bind_stream(&mut stream, &session);
+    let pages = tool_call(&mut stream, 167, "list_pages", serde_json::json!({}));
+    let listed = page_ids(&pages)[0];
+    wait_for_recycles(&env, recycles(&env) + 2);
+    for tool in ["select_page", "close_page"] {
+        let refused = tool_call(
+            &mut stream,
+            168,
+            tool,
+            serde_json::json!({"pageId": listed}),
+        );
+        assert_eq!(refused["result"]["isError"], true, "{tool}: {refused}");
+        assert!(
+            content_text(&refused).contains("run list_pages"),
+            "{tool}: {refused}"
+        );
+    }
     let first = tool_call(
         &mut stream,
         170,
@@ -3782,11 +3798,36 @@ fn grown_mcp_is_recycled_only_while_no_session_owns_a_tab() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn listed_page_ids_work_again_after_a_recycle_once_listed_anew() {
+    // One sweep recycles MCP; the next is far enough away for the calls after it.
+    let mut env = TestEnv::new_with_reaper("relist", None, Some(3000));
+    env.extra_env.push((
+        "CHROME_DEVTOOLS_MCP_RECYCLE_MB".to_string(),
+        "1".to_string(),
+    ));
+    env.start_daemon();
+    let session = env.create_session();
+    let mut stream = env.connect();
+    bind_stream(&mut stream, &session);
+    wait_for_recycles(&env, 1);
+    let select = |stream: &mut UnixStream, id| {
+        tool_call(stream, id, "select_page", serde_json::json!({"pageId": 1}))
+    };
+    let refused = select(&mut stream, 180);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    tool_call(&mut stream, 181, "list_pages", serde_json::json!({}));
+    let selected = select(&mut stream, 182);
+    assert_ne!(selected["result"]["isError"], true, "{selected}");
+    assert_eq!(selected_page_id(&selected), 1, "{selected}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn mcp_recycling_can_be_turned_off_and_keeps_a_small_mcp() {
     for (tag, limit) in [("norecycle", "0"), ("smallmcp", "100000")] {
         let mut env = TestEnv::new_with_reaper(tag, None, Some(50));
         env.extra_env.push((
-            "CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB".to_string(),
+            "CHROME_DEVTOOLS_MCP_RECYCLE_MB".to_string(),
             limit.to_string(),
         ));
         env.start_daemon();

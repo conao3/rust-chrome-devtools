@@ -83,7 +83,9 @@ const REMOVED_SESSION_HISTORY: usize = 256;
 pub(crate) const SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(60);
 /// Half of the default Node heap limit, so an MCP that keeps growing is replaced while the profile
 /// is quiet instead of running out of heap during a request.
-pub(crate) const MCP_RECYCLE_RSS_MB: u64 = 1024;
+pub(crate) const MCP_RECYCLE_MB: u64 = 1024;
+
+const STALE_PAGE_IDS_MESSAGE: &str = "page ids changed because the daemon replaced chrome-devtools-mcp to free its memory; run list_pages in this session and use the ids it returns";
 
 pub(crate) const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -205,29 +207,33 @@ pub(crate) fn session_reaper_interval() -> Duration {
         .unwrap_or(SESSION_REAPER_INTERVAL)
 }
 
-/// The MCP resident size in MiB above which a quiet daemon replaces the process. 0 turns it off.
-pub(crate) fn mcp_recycle_rss_mb() -> u64 {
-    env::var("CHROME_DEVTOOLS_MCP_RECYCLE_RSS_MB")
+/// The MCP memory size in MiB from which a quiet daemon replaces the process. 0 turns it off.
+pub(crate) fn mcp_recycle_mb() -> u64 {
+    env::var("CHROME_DEVTOOLS_MCP_RECYCLE_MB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(MCP_RECYCLE_RSS_MB)
+        .unwrap_or(MCP_RECYCLE_MB)
 }
 
-pub(crate) fn parse_vm_rss_mb(status: &str) -> Option<u64> {
-    let kib = status.lines().find_map(|line| {
-        line.strip_prefix("VmRSS:")?
-            .trim()
-            .strip_suffix("kB")?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    })?;
-    Some(kib / 1024)
+/// Resident plus swapped memory in MiB. A leaked heap is rarely touched, so on a host with swap most
+/// of it leaves the resident size while it still counts against the Node heap limit.
+pub(crate) fn parse_memory_mb(status: &str) -> Option<u64> {
+    let kib = |key: &str| {
+        status.lines().find_map(|line| {
+            line.strip_prefix(key)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    Some((kib("VmRSS:")? + kib("VmSwap:").unwrap_or(0)) / 1024)
 }
 
-/// The resident size of a process in MiB, or `None` where `/proc` does not exist.
-fn process_rss_mb(pid: u32) -> Option<u64> {
-    parse_vm_rss_mb(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+/// The memory size of a process in MiB, or `None` where `/proc` does not exist.
+fn process_memory_mb(pid: u32) -> Option<u64> {
+    parse_memory_mb(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
 }
 
 pub(crate) fn upload_file_cdp_fallback_enabled() -> bool {
@@ -271,6 +277,9 @@ pub(crate) struct SessionState {
     pub(crate) dialog_watcher: Option<Arc<cdp::DialogWatcher>>,
     pub(crate) snapshot_epoch: u64,
     pub(crate) uid_bindings: HashMap<String, UidBinding>,
+    /// MCP was replaced after this session last listed pages. The new process numbers pages anew,
+    /// so a page id the client still holds may name another tab.
+    pub(crate) page_ids_stale: bool,
 }
 
 /// What is left of a session after the daemon dropped it, so a later call with its id can say why
@@ -379,6 +388,7 @@ impl SessionRegistry {
             dialog_watcher: None,
             snapshot_epoch: 0,
             uid_bindings: HashMap::new(),
+            page_ids_stale: false,
         };
         self.sessions.insert(id.clone(), state.clone());
         state
@@ -534,6 +544,31 @@ impl SessionRegistry {
             session.uid_bindings.clear();
             session.last_used_at = SystemTime::now();
         }
+    }
+
+    /// Marks the page ids every session has seen as belonging to a replaced MCP process.
+    pub(crate) fn expire_page_ids(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.page_ids_stale = true;
+        }
+    }
+
+    pub(crate) fn page_ids_listed(&mut self, id: &str) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.page_ids_stale = false;
+        }
+    }
+
+    /// Refuses a page id chosen by the client until the session lists the pages of the new MCP.
+    pub(crate) fn check_page_ids(&self, id: &str) -> Result<(), String> {
+        if self
+            .sessions
+            .get(id)
+            .is_some_and(|session| session.page_ids_stale)
+        {
+            return Err(STALE_PAGE_IDS_MESSAGE.to_string());
+        }
+        Ok(())
     }
 
     pub(crate) fn clear_sessions(&mut self, reason: &str) {
@@ -944,8 +979,8 @@ impl RouterShared {
     }
 
     /// Replaces an MCP process that grew to `limit_mb` while nothing depends on it: no request is
-    /// running and no session owns a tab, so no MCP page id is held anywhere. Sessions without a
-    /// tab hold no MCP state and stay. Requests count as in flight before they take the runtime
+    /// running and no session owns a tab. Sessions without a tab stay, but must list pages again
+    /// before they name one, because the new process numbers pages anew. Requests count as in flight before they take the runtime
     /// lock, so one that arrives during the replacement waits for it and uses the new process.
     fn recycle_grown_mcp(&self, limit_mb: u64) -> Result<(), String> {
         if limit_mb == 0 {
@@ -955,26 +990,33 @@ impl RouterShared {
             .runtime
             .lock()
             .map_err(|_| "MCP runtime lock poisoned".to_string())?;
-        let Some(rss_mb) = process_rss_mb(runtime.child.id()).filter(|rss| *rss >= limit_mb) else {
+        let Some(size_mb) = process_memory_mb(runtime.child.id()).filter(|size| *size >= limit_mb)
+        else {
             return Ok(());
         };
         if self.in_flight.load(Ordering::SeqCst) > 0 || !is_devtools_ready(runtime.port) {
             return Ok(());
         }
-        let owns_tab = self
-            .sessions
-            .0
-            .lock()
-            .map_err(|_| "session registry poisoned".to_string())?
-            .sessions
-            .values()
-            .any(|session| session.page_id.is_some());
-        if owns_tab {
-            return Ok(());
+        {
+            let mut registry = self
+                .sessions
+                .0
+                .lock()
+                .map_err(|_| "session registry poisoned".to_string())?;
+            if registry
+                .sessions
+                .values()
+                .any(|session| session.page_id.is_some())
+            {
+                return Ok(());
+            }
+            // Expire the ids before the replacement starts: `session_attach` does not wait for the
+            // runtime lock.
+            registry.expire_page_ids();
         }
         let generation = runtime.connection.generation() + 1;
         *runtime = start_mcp_runtime(&self.profile, generation)?;
-        let reason = format!("mcp resident size {rss_mb} MiB reached {limit_mb} MiB");
+        let reason = format!("mcp memory size {size_mb} MiB reached {limit_mb} MiB");
         eprintln!("mcp_recycled {reason}");
         record_daemon_recycle(&self.profile, &reason);
         Ok(())
@@ -1266,7 +1308,7 @@ impl RouterHandle {
 
     /// Called while the profile is quiet; see `RouterShared::recycle_grown_mcp`.
     pub(crate) fn recycle_grown_mcp(&self) {
-        if let Err(error) = self.shared.recycle_grown_mcp(mcp_recycle_rss_mb()) {
+        if let Err(error) = self.shared.recycle_grown_mcp(mcp_recycle_mb()) {
             eprintln!("warning: failed to recycle MCP: {error}");
         }
     }
@@ -3307,6 +3349,7 @@ fn route_request(
                 let _tabs = tab_changes();
                 forward_line(mcp, &raw, timeout)?
             };
+            mark_page_ids_listed(sessions, session_id, &lines);
             Ok(annotate_session_page(
                 lines,
                 session_id.and_then(|id| session_page(sessions, id)),
@@ -3460,6 +3503,28 @@ fn route_request(
     }
 }
 
+fn mark_page_ids_listed(sessions: &SharedSessions, session_id: Option<&str>, lines: &[String]) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if lines.last().is_some_and(|last| !response_is_error(last)) {
+        if let Ok(mut registry) = sessions.0.lock() {
+            registry.page_ids_listed(session_id);
+        }
+    }
+}
+
+/// The tool error for a page id that a replaced MCP process handed out, if this is one.
+fn stale_page_id_response(
+    sessions: &SharedSessions,
+    session_id: Option<&str>,
+    value: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let message = sessions.0.lock().ok()?.check_page_ids(session_id?).err()?;
+    let id = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    Some(native_tool_response(id, message, true))
+}
+
 fn annotate_session_page(mut lines: Vec<String>, page_id: Option<u64>) -> Vec<String> {
     if let (Some(last), Some(page_id)) = (lines.last_mut(), page_id) {
         *last = rewrite_selected_page(last, page_id);
@@ -3503,6 +3568,7 @@ fn route_new_page(
         .and_then(|port| cdp::page_target_ids(port).ok())
         .unwrap_or_default();
     let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
+    mark_page_ids_listed(sessions, session_id, &lines);
     if let (Some(session_id), Some(last)) = (session_id, lines.last()) {
         if !response_is_error(last) {
             if let Ok(response) = serde_json::from_str::<serde_json::Value>(last) {
@@ -3538,6 +3604,9 @@ fn route_select_page(
         .and_then(|params| params.get("arguments"))
         .and_then(|arguments| arguments.get("pageId"))
         .and_then(|page_id| page_id.as_u64());
+    if let Some(refused) = stale_page_id_response(sessions, session_id, value) {
+        return Ok(refused);
+    }
     let _tabs = tab_changes();
     let lines = forward_line(mcp, line, timeout)?;
     if let (Some(session_id), Some(page_id)) = (session_id, requested) {
@@ -3581,6 +3650,11 @@ fn route_close_page(
         .and_then(|params| params.get("arguments"))
         .and_then(|arguments| arguments.get("pageId"))
         .and_then(|page_id| page_id.as_u64());
+    if requested.is_some() {
+        if let Some(refused) = stale_page_id_response(sessions, session_id, value) {
+            return Ok(refused);
+        }
+    }
     let page_id = match (session_id, requested) {
         (_, Some(page_id)) => Some(page_id),
         (Some(session_id), None) => {
@@ -4089,7 +4163,12 @@ pub(crate) fn handle_control_command(
         "session_attach" => {
             let id = parse_session_arg(rest).map_err(DaemonError::Client)?;
             let page_id = parse_page_arg(rest).map_err(DaemonError::Client)?;
-            let result = lock_sessions(sessions)?.set_page(&id, page_id, false, None);
+            let result = {
+                let mut registry = lock_sessions(sessions)?;
+                registry
+                    .check_page_ids(&id)
+                    .and_then(|()| registry.set_page(&id, page_id, false, None))
+            };
             match result {
                 Ok(()) => write_control_line(stream, &format!("session={id} page={page_id}"))?,
                 Err(message) => write_control_line(stream, &format_control_error_line(&message))?,

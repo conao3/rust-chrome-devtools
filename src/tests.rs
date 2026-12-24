@@ -384,6 +384,7 @@ fn format_session_line_renders_all_fields() {
         dialog_watcher: None,
         snapshot_epoch: 0,
         uid_bindings: std::collections::HashMap::new(),
+        page_ids_stale: false,
     };
     let line = format_session_line(&state);
     assert!(line.starts_with("session=sess-test "));
@@ -2483,17 +2484,19 @@ fn daemon_bind_order_cleans_up_on_failure_and_mcp_command_returns_err_without_po
 
 #[test]
 fn a_planned_recycle_is_the_last_event_but_not_a_respawn() {
-    let health = "ts=1 event=respawn reason=mcp exited\nts=2 event=recycle reason=mcp resident size 1100 MiB reached 1024 MiB\n";
+    let health = "ts=1 event=respawn reason=mcp exited\nts=2 event=recycle reason=mcp memory size 1100 MiB reached 1024 MiB\n";
     let (last, abnormal, respawns) = crate::daemon::parse_daemon_health(health).unwrap();
     assert!(last.starts_with("ts=2 event=recycle "), "{last}");
     assert_eq!((abnormal, respawns), (0, 1));
 }
 
 #[test]
-fn vm_rss_is_read_in_mebibytes() {
-    let status = "Name:\tnode\nVmHWM:\t 9999999 kB\nVmRSS:\t 1048576 kB\nThreads:\t11\n";
-    assert_eq!(crate::router::parse_vm_rss_mb(status), Some(1024));
-    assert_eq!(crate::router::parse_vm_rss_mb("Name:\tkthreadd\n"), None);
+fn mcp_memory_counts_swapped_pages() {
+    let status = "Name:\tnode\nVmHWM:\t 9999999 kB\nVmRSS:\t   74342 kB\nVmSwap:\t  974234 kB\n";
+    assert_eq!(crate::router::parse_memory_mb(status), Some(1024));
+    let without_swap = "VmRSS:\t 1048576 kB\n";
+    assert_eq!(crate::router::parse_memory_mb(without_swap), Some(1024));
+    assert_eq!(crate::router::parse_memory_mb("Name:\tkthreadd\n"), None);
 }
 
 #[test]
@@ -2665,6 +2668,7 @@ fn control_protocol_escapes_multiline_errors_and_spoofed_session_fields() {
         dialog_watcher: None,
         snapshot_epoch: 5,
         uid_bindings: std::collections::HashMap::new(),
+        page_ids_stale: false,
     };
     let line = format_session_line(&state);
     assert_eq!(line.lines().count(), 1, "session line split: {line}");
@@ -3089,6 +3093,7 @@ fn pbt_format_session_line_and_control_error_roundtrip_arbitrary_strings() {
             dialog_watcher: None,
             snapshot_epoch,
             uid_bindings: std::collections::HashMap::new(),
+            page_ids_stale: false,
         };
 
         let wire = format_session_line(&state);
