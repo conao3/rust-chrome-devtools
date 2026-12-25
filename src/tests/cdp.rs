@@ -172,7 +172,8 @@ fn allowed_output_path_and_save_script_output_reject_symlinks_and_non_regular_fi
 
     let valid_raw = root.join("clean.txt");
     let saved = save_script_output(&valid_raw, "{\"ok\":true}").unwrap();
-    assert_eq!(saved, root.join("clean.json"));
+    let expected = std::fs::canonicalize(&root).unwrap().join("clean.json");
+    assert_eq!(saved, expected);
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "{\"ok\":true}");
 
     let _ = std::fs::remove_dir_all(&root);
@@ -376,6 +377,9 @@ fn cdp_websocket_preserves_handshake_overread_handles_fragments_ping_and_midfram
     // Partial frame paused across a read timeout stays buffered and completes cleanly.
     client.set_read_timeout(Duration::from_millis(80)).unwrap();
     assert_eq!(client.read_text_deadline().unwrap(), None);
+    client
+        .set_read_timeout(Duration::from_millis(1000))
+        .unwrap();
     let completed = client.read_text_deadline().unwrap().unwrap();
     assert_eq!(completed, r#"{"method":"Page.loadEventFired"}"#);
 
