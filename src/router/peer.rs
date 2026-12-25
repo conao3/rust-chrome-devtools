@@ -11,6 +11,12 @@ pub(super) type Nfds = std::ffi::c_ulong;
 
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    fn recv(
+        sockfd: std::ffi::c_int,
+        buf: *mut std::ffi::c_void,
+        len: usize,
+        flags: std::ffi::c_int,
+    ) -> isize;
     #[cfg(unix)]
     fn geteuid() -> u32;
     #[cfg(target_os = "linux")]
@@ -40,15 +46,21 @@ pub(super) struct LinuxUcred {
     gid: u32,
 }
 
+pub(super) const POLLIN: i16 = 0x01;
 pub(super) const POLLERR: i16 = 0x08;
 pub(super) const POLLHUP: i16 = 0x10;
 pub(super) const POLLNVAL: i16 = 0x20;
+const MSG_PEEK: std::ffi::c_int = 0x02;
+#[cfg(target_os = "macos")]
+const MSG_DONTWAIT: std::ffi::c_int = 0x80;
+#[cfg(not(target_os = "macos"))]
+const MSG_DONTWAIT: std::ffi::c_int = 0x40;
 
 pub(crate) fn client_disconnected(stream: &UnixStream) -> Result<bool, DaemonError> {
     loop {
         let mut fd = PollFd {
             fd: stream.as_raw_fd(),
-            events: 0,
+            events: POLLIN,
             revents: 0,
         };
         // SAFETY: fd is one valid PollFd, and the zero timeout keeps poll(2) from blocking.
@@ -62,7 +74,41 @@ pub(crate) fn client_disconnected(stream: &UnixStream) -> Result<bool, DaemonErr
                 "failed to inspect daemon client connection: {error}"
             )));
         }
-        return Ok(fd.revents & (POLLHUP | POLLERR | POLLNVAL) != 0);
+        if fd.revents & (POLLHUP | POLLERR | POLLNVAL) != 0 {
+            return Ok(true);
+        }
+        if fd.revents & POLLIN == 0 {
+            return Ok(false);
+        }
+        let mut byte: u8 = 0;
+        // SAFETY: byte is a valid 1-byte buffer, and MSG_PEEK | MSG_DONTWAIT avoids blocking or consuming data.
+        let peeked = unsafe {
+            recv(
+                stream.as_raw_fd(),
+                (&raw mut byte).cast::<std::ffi::c_void>(),
+                1,
+                MSG_PEEK | MSG_DONTWAIT,
+            )
+        };
+        if peeked == 0 {
+            return Ok(true);
+        }
+        if peeked > 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected => return Ok(true),
+            _ => {
+                return Err(DaemonError::Client(format!(
+                    "failed to inspect daemon client connection: {error}"
+                )));
+            }
+        }
     }
 }
 
