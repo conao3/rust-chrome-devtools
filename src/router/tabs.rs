@@ -106,14 +106,6 @@ pub(super) fn page_scoped_tool(mcp: &McpConnection, name: &str) -> Result<bool, 
         .any(|tool| tool.name == name && runs_on_session_page(name, tool.takes_page_id)))
 }
 
-pub(super) fn forward_line(
-    mcp: &McpConnection,
-    line: &str,
-    timeout: Duration,
-) -> Result<Vec<String>, String> {
-    mcp.forward(line, timeout)
-}
-
 pub(super) fn mcp_call(
     mcp: &McpConnection,
     request: serde_json::Value,

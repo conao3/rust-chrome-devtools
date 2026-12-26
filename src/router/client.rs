@@ -114,6 +114,16 @@ pub(crate) fn read_bounded_line<R: BufRead + ?Sized>(
     Ok(bytes)
 }
 
+fn write_client_line(stream: &mut UnixStream, line: &str) -> Result<(), DaemonError> {
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|error| {
+            DaemonError::Client(format!("failed to write daemon client response: {error}"))
+        })
+}
+
 pub(crate) fn handle_daemon_client(
     mut stream: UnixStream,
     router: RouterHandle,
@@ -194,15 +204,7 @@ pub(crate) fn handle_daemon_client(
                 if let Some(lines) = disabled_tool_response_for_value(profile, value) {
                     drop(upload_file_log_for_value(Some(value), bound.id.as_deref()));
                     for response_line in lines {
-                        stream
-                            .write_all(response_line.as_bytes())
-                            .and_then(|_| stream.write_all(b"\n"))
-                            .and_then(|_| stream.flush())
-                            .map_err(|error| {
-                                DaemonError::Client(format!(
-                                    "failed to write daemon client response: {error}"
-                                ))
-                            })?;
+                        write_client_line(&mut stream, &response_line)?;
                     }
                     continue;
                 }
@@ -214,15 +216,7 @@ pub(crate) fn handle_daemon_client(
             if let Some(id) = request.id() {
                 let response =
                     jsonrpc_error_response(id, -32000, "session bind required for MCP forwarding");
-                stream
-                    .write_all(response.as_bytes())
-                    .and_then(|_| stream.write_all(b"\n"))
-                    .and_then(|_| stream.flush())
-                    .map_err(|error| {
-                        DaemonError::Client(format!(
-                            "failed to write daemon client response: {error}"
-                        ))
-                    })?;
+                write_client_line(&mut stream, &response)?;
             }
             continue;
         }
@@ -233,15 +227,7 @@ pub(crate) fn handle_daemon_client(
             .and_then(|value| try_native_tool_value(profile, sessions, bound.id.as_deref(), value))
         {
             for response_line in lines {
-                stream
-                    .write_all(response_line.as_bytes())
-                    .and_then(|_| stream.write_all(b"\n"))
-                    .and_then(|_| stream.flush())
-                    .map_err(|error| {
-                        DaemonError::Client(format!(
-                            "failed to write daemon client response: {error}"
-                        ))
-                    })?;
+                write_client_line(&mut stream, &response_line)?;
             }
             if let Some(id) = bound.id.as_ref() {
                 let (lock, _) = &**sessions;
@@ -265,13 +251,7 @@ pub(crate) fn handle_daemon_client(
             }
         };
         for response_line in wait_forward_response(&stream, response)? {
-            stream
-                .write_all(response_line.as_bytes())
-                .and_then(|_| stream.write_all(b"\n"))
-                .and_then(|_| stream.flush())
-                .map_err(|error| {
-                    DaemonError::Client(format!("failed to write daemon client response: {error}"))
-                })?;
+            write_client_line(&mut stream, &response_line)?;
             if let Some(id) = bound.id.as_ref() {
                 let (lock, _) = &**sessions;
                 if let Ok(mut registry) = lock.lock() {

@@ -152,7 +152,7 @@ pub(crate) fn read_daemon_health(profile: &Profile) -> Option<(String, usize, us
     read_daemon_health_from(&path)
 }
 
-pub(crate) fn read_runtime_port(profile: &Profile) -> Option<u16> {
+pub(crate) fn current_port(profile: &Profile) -> Option<u16> {
     let path = daemon_port_path(profile).ok()?;
     let raw = fs::read_to_string(path).ok()?;
     parse_runtime_port(&raw)
@@ -166,10 +166,6 @@ pub(crate) fn write_runtime_port(profile: &Profile, port: u16) -> Result<()> {
     let _ = ensure_daemon_dir()?;
     let path = daemon_port_path(profile)?;
     write_private_file_atomically(&path, port.to_string().as_bytes())
-}
-
-pub(crate) fn current_port(profile: &Profile) -> Option<u16> {
-    read_runtime_port(profile)
 }
 
 pub(crate) fn pick_free_port() -> Result<u16> {
@@ -847,7 +843,7 @@ pub(crate) fn apply_wayland_display(command: &mut Command, wayland_display: Opti
 }
 
 pub(crate) fn reusable_chrome_port(profile: &Profile) -> Result<Option<u16>> {
-    if let Some(port) = read_runtime_port(profile) {
+    if let Some(port) = current_port(profile) {
         if is_devtools_ready(port) {
             return Ok(Some(port));
         }

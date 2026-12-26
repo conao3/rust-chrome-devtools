@@ -20,11 +20,11 @@ pub(super) fn route_request(
     let timeout = request.timeout();
     let IncomingRequest { raw, value } = request;
     let Some(value) = value else {
-        return forward_line(mcp, &raw, timeout);
+        return mcp.forward(&raw, timeout);
     };
     let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if method == "tools/list" {
-        let mut lines = forward_line(mcp, &raw, timeout)?;
+        let mut lines = mcp.forward(&raw, timeout)?;
         if let Some(last) = lines.last_mut() {
             *last = strip_page_id_schema(last);
             *last = inject_native_tool_defs(last);
@@ -35,7 +35,7 @@ pub(super) fn route_request(
         return Ok(lines);
     }
     if method != "tools/call" {
-        return forward_line(mcp, &raw, timeout);
+        return mcp.forward(&raw, timeout);
     }
     let name = value
         .get("params")
@@ -49,7 +49,7 @@ pub(super) fn route_request(
         "list_pages" => {
             let lines = {
                 let _tabs = tab_changes();
-                forward_line(mcp, &raw, timeout)?
+                mcp.forward(&raw, timeout)?
             };
             mark_page_ids_listed(sessions, session_id, &lines);
             Ok(annotate_session_page(
@@ -127,7 +127,7 @@ pub(super) fn route_request(
             } else {
                 None
             };
-            let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
+            let lines = mcp.forward(&forwarded.to_string(), timeout)?;
             let lines = if let Some(request_id) = upload_request_id.as_deref() {
                 let needs_fallback =
                     lines.last().map(|line| upload_file_needs_fallback(line)) == Some(true);
@@ -201,7 +201,7 @@ pub(super) fn route_request(
                 Ok(lines)
             }
         }
-        _ => forward_line(mcp, &raw, timeout),
+        _ => mcp.forward(&raw, timeout),
     }
 }
 
@@ -273,7 +273,7 @@ pub(super) fn route_new_page(
     let before = port
         .and_then(|port| cdp::page_target_ids(port).ok())
         .unwrap_or_default();
-    let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
+    let lines = mcp.forward(&forwarded.to_string(), timeout)?;
     mark_page_ids_listed(sessions, session_id, &lines);
     if let (Some(session_id), Some(last)) = (session_id, lines.last()) {
         if !response_is_error(last) {
@@ -314,7 +314,7 @@ pub(super) fn route_select_page(
         return Ok(refused);
     }
     let _tabs = tab_changes();
-    let lines = forward_line(mcp, line, timeout)?;
+    let lines = mcp.forward(line, timeout)?;
     if let (Some(session_id), Some(page_id)) = (session_id, requested) {
         let errored = lines.last().is_none_or(|last| response_is_error(last));
         if !errored {
@@ -382,7 +382,7 @@ pub(super) fn route_close_page(
             return Ok(native_tool_response(id, message, true));
         }
     }
-    let lines = forward_line(mcp, &forwarded.to_string(), timeout)?;
+    let lines = mcp.forward(&forwarded.to_string(), timeout)?;
     if let (Some(session_id), Some(page_id)) = (session_id, page_id) {
         if session_page(sessions, session_id) == Some(page_id) {
             let (lock, _) = &**sessions;

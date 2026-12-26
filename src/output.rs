@@ -15,7 +15,6 @@ pub enum OutputFormat {
 
 pub struct Response {
     pub value: Value,
-    pub text: Option<String>,
 }
 
 /// Writes to stdout and treats a closed pipe as success: the consumer (`head`, a failed `python3`)
@@ -43,14 +42,11 @@ pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<S
             out.push('\n');
             out
         }
-        OutputFormat::Text => match response.text {
-            Some(text) => text,
-            None => {
-                let mut out = String::new();
-                text(&response.value, None, &mut out);
-                out
-            }
-        },
+        OutputFormat::Text => {
+            let mut out = String::new();
+            text(&response.value, None, &mut out);
+            out
+        }
         OutputFormat::Table => {
             let mut out = String::new();
             table(title, &response.value, &mut out);
@@ -276,8 +272,13 @@ pub(crate) mod tests {
     fn table_aligns_wide_characters() {
         let mut out = String::new();
         table("Review", &json!({"Body": "本文\nab"}), &mut out);
-        let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
-        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
+        assert_closed_table_blocks(&out);
+        let rows: Vec<&str> = out.lines().filter(|line| line.starts_with('|')).collect();
+        assert_eq!(
+            rows,
+            ["|   Review    |", "| Body | 本文 |", "|      | ab   |"],
+            "{out}"
+        );
     }
 
     pub(crate) fn assert_closed_table_blocks(rendered: &str) {
@@ -341,7 +342,6 @@ pub(crate) mod tests {
             "ListProfiles",
             Response {
                 value: json!({"Profiles": [{"Name": "default", "UserDataDir": "~/.config/cdt"}]}),
-                text: None,
             },
             OutputFormat::Table,
         )
@@ -354,7 +354,6 @@ pub(crate) mod tests {
             "ListSessions",
             Response {
                 value: json!({"Sessions": []}),
-                text: None,
             },
             OutputFormat::Table,
         )
@@ -363,7 +362,6 @@ pub(crate) mod tests {
             "ListSessions",
             Response {
                 value: json!({"Sessions": [{"SessionId": "sess-1", "Owned": false}]}),
-                text: None,
             },
             OutputFormat::Table,
         )
@@ -377,10 +375,7 @@ pub(crate) mod tests {
 
         let empty_obj = render(
             "EmptyObject",
-            Response {
-                value: json!({}),
-                text: None,
-            },
+            Response { value: json!({}) },
             OutputFormat::Table,
         )
         .unwrap();

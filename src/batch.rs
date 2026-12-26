@@ -115,6 +115,14 @@ pub(crate) fn parse_shorthand_step(input: &str) -> Result<Value> {
 }
 
 pub(crate) fn execute_batch(options: &BatchOptions) -> Result<BatchRun> {
+    // A bad reference in a later step must not surface after earlier steps have taken effect.
+    for step in &options.steps {
+        if step.get("Type").and_then(Value::as_str) == Some("tool") {
+            if let Some(arguments) = step.get("Args") {
+                validate_refs(arguments).map_err(parameter)?;
+            }
+        }
+    }
     let profile = &options.profile;
     ensure_daemon(profile)?;
     let socket_path = daemon_socket_path(profile)?;
@@ -338,6 +346,24 @@ fn is_navigation_context_loss(
     in_result || in_error
 }
 
+const REF_TYPE_ERROR: &str = "$ref must be a string";
+
+/// Checks the type of every `$ref` in `value` as `resolve_refs` does, without any results.
+pub(crate) fn validate_refs(value: &Value) -> std::result::Result<(), String> {
+    match value {
+        Value::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+            if map["$ref"].is_string() {
+                Ok(())
+            } else {
+                Err(REF_TYPE_ERROR.to_string())
+            }
+        }
+        Value::Object(map) => map.values().try_for_each(validate_refs),
+        Value::Array(items) => items.iter().try_for_each(validate_refs),
+        _ => Ok(()),
+    }
+}
+
 /// `path` segments are dot-separated; numeric segments index into arrays.
 pub(crate) fn resolve_refs(
     value: serde_json::Value,
@@ -348,7 +374,7 @@ pub(crate) fn resolve_refs(
             let path = map
                 .get("$ref")
                 .and_then(|value| value.as_str())
-                .ok_or_else(|| "$ref must be a string".to_string())?;
+                .ok_or_else(|| REF_TYPE_ERROR.to_string())?;
             Ok(resolve_path(path, results))
         }
         serde_json::Value::Object(map) => {
@@ -371,28 +397,15 @@ pub(crate) fn resolve_refs(
 
 pub(crate) fn resolve_path(path: &str, results: &[serde_json::Value]) -> serde_json::Value {
     let mut parts = path.split('.');
-    let Some(label) = parts.next() else {
-        return serde_json::Value::Null;
-    };
-    let Some(entry) = results
+    let label = parts.next().unwrap_or_default();
+    let mut current = results
         .iter()
-        .find(|entry| entry.get("Label").and_then(|value| value.as_str()) == Some(label))
-    else {
-        return serde_json::Value::Null;
-    };
-    let mut current = entry.clone();
+        .find(|entry| entry.get("Label").and_then(|value| value.as_str()) == Some(label));
     for part in parts {
-        current = if let Ok(index) = part.parse::<usize>() {
-            current
-                .get(index)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-        } else {
-            current
-                .get(part)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)
-        };
+        current = current.and_then(|value| match part.parse::<usize>() {
+            Ok(index) => value.get(index),
+            Err(_) => value.get(part),
+        });
     }
-    current
+    current.cloned().unwrap_or(serde_json::Value::Null)
 }

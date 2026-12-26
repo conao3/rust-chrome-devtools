@@ -141,8 +141,8 @@ fn session_registry_unbind_clears_owned() {
 fn session_registry_touch_updates_last_used_at() {
     let mut registry = SessionRegistry::default();
     let state = registry.create();
-    let before = registry.sessions.get(&state.id).unwrap().last_used_at;
-    std::thread::sleep(Duration::from_millis(5));
+    let before = SystemTime::now() - Duration::from_secs(60);
+    registry.sessions.get_mut(&state.id).unwrap().last_used_at = before;
     registry.touch(&state.id);
     let after = registry.sessions.get(&state.id).unwrap().last_used_at;
     assert!(after > before);

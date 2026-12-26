@@ -124,8 +124,7 @@ fn batch_treats_a_navigation_context_loss_as_navigated() {
 
 #[test]
 fn batch_rejects_a_sleep_tool_step_before_running_anything() {
-    let mut env = TestEnv::new("batchsleep");
-    env.start_daemon();
+    let env = TestEnv::new("batchsleep");
     let script = write_script(
         &env,
         r#"[{"Type":"tool","Name":"take_snapshot"},{"Type":"tool","Name":"sleep_ms","Args":{"ms":1000}}]"#,
@@ -146,13 +145,33 @@ fn batch_rejects_a_sleep_tool_step_before_running_anything() {
 
 #[test]
 fn batch_reports_the_keys_of_a_step_without_type() {
-    let mut env = TestEnv::new("batchkeys");
-    env.start_daemon();
+    let env = TestEnv::new("batchkeys");
     let script = write_script(&env, r#"[{"Name":"take_snapshot","Args":{}}]"#);
     let (ok, output) = env.run_cli(&arg_refs(&batch_args("sess-bogus", &script)));
     assert!(!ok);
     assert!(
         output.contains("step 1 missing 'Type' (found: Name, Args)"),
         "output: {output}"
+    );
+}
+
+#[test]
+fn batch_rejects_a_mistyped_reference_before_running_anything() {
+    // No daemon runs, so reaching the first step would end in a target error instead.
+    let env = TestEnv::new("batchref");
+    let script = write_script(
+        &env,
+        r#"[{"Type":"tool","Name":"take_snapshot"},{"Type":"tool","Name":"goto","Args":{"x":{"$ref":1}}}]"#,
+    );
+    let output = env
+        .cli()
+        .args(batch_args("sess-bogus", &script))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(252));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"Steps": [], "Error": "$ref must be a string"})
     );
 }

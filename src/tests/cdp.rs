@@ -195,13 +195,10 @@ pub(crate) fn build_server_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Ve
     frame
 }
 
-pub(crate) fn read_masked_client_ws_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+/// Reads the rest of a masked frame whose second header byte is `len_byte`.
+fn read_masked_payload(stream: &mut std::net::TcpStream, len_byte: u8) -> Vec<u8> {
     use std::io::Read;
-    let mut head = [0_u8; 2];
-    stream.read_exact(&mut head).unwrap();
-    assert_ne!(head[1] & 0x80, 0, "client frame must be masked");
-    let opcode = head[0] & 0x0f;
-    let mut len = (head[1] & 0x7f) as usize;
+    let mut len = (len_byte & 0x7f) as usize;
     if len == 126 {
         let mut ext = [0_u8; 2];
         stream.read_exact(&mut ext).unwrap();
@@ -218,6 +215,16 @@ pub(crate) fn read_masked_client_ws_frame(stream: &mut std::net::TcpStream) -> (
     for (idx, byte) in payload.iter_mut().enumerate() {
         *byte ^= mask[idx % 4];
     }
+    payload
+}
+
+pub(crate) fn read_masked_client_ws_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+    use std::io::Read;
+    let mut head = [0_u8; 2];
+    stream.read_exact(&mut head).unwrap();
+    assert_ne!(head[1] & 0x80, 0, "client frame must be masked");
+    let opcode = head[0] & 0x0f;
+    let payload = read_masked_payload(stream, head[1]);
     (opcode, payload)
 }
 
@@ -512,30 +519,12 @@ fn wrap_boolean_expression_and_click_text_guard_handle_comments_and_dom_shifts()
                     )
                     .unwrap();
                 let mut eval_step = 0usize;
-                while let Ok(mut head) = {
+                while let Ok(head) = {
                     use std::io::Read;
                     let mut h = [0_u8; 2];
                     stream.read_exact(&mut h).map(|_| h)
                 } {
-                    use std::io::Read;
-                    let mut len = (head[1] & 0x7f) as usize;
-                    if len == 126 {
-                        let mut ext = [0_u8; 2];
-                        stream.read_exact(&mut ext).unwrap();
-                        len = u16::from_be_bytes(ext) as usize;
-                    } else if len == 127 {
-                        let mut ext = [0_u8; 8];
-                        stream.read_exact(&mut ext).unwrap();
-                        len = u64::from_be_bytes(ext) as usize;
-                    }
-                    let mut mask = [0_u8; 4];
-                    stream.read_exact(&mut mask).unwrap();
-                    let mut payload = vec![0_u8; len];
-                    stream.read_exact(&mut payload).unwrap();
-                    for (i, b) in payload.iter_mut().enumerate() {
-                        *b ^= mask[i % 4];
-                    }
-                    let _ = &mut head;
+                    let payload = read_masked_payload(&mut stream, head[1]);
                     let msg: serde_json::Value =
                         serde_json::from_str(&String::from_utf8(payload).unwrap()).unwrap();
                     let id = msg["id"].as_i64().unwrap();
@@ -702,23 +691,7 @@ fn frame_locate_and_click_point_traverse_same_origin_and_cross_origin_iframes_on
             if head[0] & 0x0f == 0x8 {
                 break;
             }
-            let mut len = (head[1] & 0x7f) as usize;
-            if len == 126 {
-                let mut ext = [0_u8; 2];
-                stream.read_exact(&mut ext).unwrap();
-                len = u16::from_be_bytes(ext) as usize;
-            } else if len == 127 {
-                let mut ext = [0_u8; 8];
-                stream.read_exact(&mut ext).unwrap();
-                len = u64::from_be_bytes(ext) as usize;
-            }
-            let mut mask = [0_u8; 4];
-            stream.read_exact(&mut mask).unwrap();
-            let mut data = vec![0_u8; len];
-            stream.read_exact(&mut data).unwrap();
-            for (i, b) in data.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
+            let data = read_masked_payload(&mut stream, head[1]);
             let msg: serde_json::Value =
                 serde_json::from_str(&String::from_utf8(data).unwrap()).unwrap();
             let id = msg["id"].clone();

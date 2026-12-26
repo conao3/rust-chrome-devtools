@@ -296,7 +296,7 @@ pub(crate) fn write_command_output(
 ) -> Result<()> {
     let rendered = output::render(
         &grammar::pascal_case(name),
-        Response { value, text: None },
+        Response { value },
         output_format,
     )?;
     match output_file {

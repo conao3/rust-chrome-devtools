@@ -306,7 +306,8 @@ fn page_scoped_arguments_must_be_an_object() {
 #[test]
 fn snapshot_uid_scanner_ignores_urls_quotes_and_non_snapshot_tokens() {
     use crate::router::{
-        collect_text_uids, is_snapshot_raw_uid, replace_text_uids, should_rewrite_uid_response,
+        RawUids, collect_text_uids, is_snapshot_raw_uid, replace_text_uids,
+        should_rewrite_uid_response,
     };
 
     assert!(is_snapshot_raw_uid("1_0"));
@@ -333,9 +334,14 @@ fn snapshot_uid_scanner_ignores_urls_quotes_and_non_snapshot_tokens() {
         "snapshot page=2 uid=2_button uid=2_after\n",
         "console: user_uid=1_0 query?uid=2_button&ok=1 uid=admin"
     );
-    let mut collected = Vec::new();
+    let mut collected = RawUids::default();
     collect_text_uids(sample, &mut collected);
-    assert_eq!(collected, vec!["1_0", "1_1", "2_button", "2_after"]);
+    assert_eq!(collected.ordered, vec!["1_0", "1_1", "2_button", "2_after"]);
+    collect_text_uids("uid=3_0 uid=1_1 uid=3_0", &mut collected);
+    assert_eq!(
+        collected.ordered,
+        vec!["1_0", "1_1", "2_button", "2_after", "3_0"]
+    );
 
     let mut replacements = std::collections::HashMap::new();
     replacements.insert("1_0".to_string(), "u:s:1:1_0".to_string());

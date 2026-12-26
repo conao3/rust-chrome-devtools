@@ -293,7 +293,7 @@ fn pbt_output_table_closes_borders_and_matches_display_widths_for_arbitrary_json
     for _ in 0..400 {
         let title = rng.hostile_string(0, 8);
         let value = rng.arbitrary_json(3);
-        let rendered = render(&title, Response { value, text: None }, OutputFormat::Table).unwrap();
+        let rendered = render(&title, Response { value }, OutputFormat::Table).unwrap();
         for ch in rendered.chars() {
             assert!(
                 ch == '\n' || !ch.is_control(),

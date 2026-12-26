@@ -44,18 +44,7 @@ pub(crate) fn tool_call(
     name: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
-    json_roundtrip(
-        stream,
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {
-                "name": name,
-                "arguments": arguments
-            }
-        }),
-    )
+    raw_tool_call(stream, id.into(), name, arguments)
 }
 
 pub(crate) fn content_text(response: &serde_json::Value) -> &str {

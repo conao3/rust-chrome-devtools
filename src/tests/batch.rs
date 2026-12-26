@@ -85,3 +85,38 @@ fn parse_steps_suggests_the_pascal_case_key_for_a_lowercase_or_mcp_style_key() {
         parse_steps(&args(&[r#"[{"Type":"tool","Name":"goto","Whatever":1}]"#])).unwrap_err();
     assert!(!error.message().contains("rename the keys"), "{error}");
 }
+
+#[test]
+fn validate_refs_agrees_with_resolve_refs_on_every_reference_shape() {
+    for (arguments, valid) in [
+        (serde_json::json!({"x": {"$ref": "a.b"}}), true),
+        (serde_json::json!({"x": {"$ref": 1, "y": 2}}), true),
+        (serde_json::json!({"$ref": 1}), false),
+        (serde_json::json!({"x": [{"y": {"$ref": null}}]}), false),
+    ] {
+        assert_eq!(validate_refs(&arguments).is_ok(), valid, "{arguments}");
+        assert_eq!(
+            validate_refs(&arguments).err(),
+            resolve_refs(arguments, &[]).err()
+        );
+    }
+}
+
+#[test]
+fn resolve_path_indexes_by_segment_and_returns_null_when_a_segment_is_missing() {
+    let results = vec![
+        serde_json::json!({"Label": "a", "Result": [{"t": 1}]}),
+        serde_json::json!({"Label": "a", "Result": 2}),
+        serde_json::json!({"Label": "", "Result": {"": 3}}),
+    ];
+    assert_eq!(resolve_path("a", &results), results[0]);
+    assert_eq!(resolve_path("a.Result.0.t", &results), 1);
+    assert_eq!(resolve_path(".Result.", &results), 3);
+    for missing in ["b", "a.Result.1", "a.Result.0.t.u", "a.x.y", "a."] {
+        assert_eq!(
+            resolve_path(missing, &results),
+            serde_json::Value::Null,
+            "{missing}"
+        );
+    }
+}

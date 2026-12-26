@@ -59,6 +59,7 @@ impl RealChrome {
                 "--disable-gpu",
                 "--no-first-run",
                 "--site-per-process",
+                "--no-proxy-server",
                 "--host-resolver-rules=MAP crossorigin.test 127.0.0.1",
                 "--remote-debugging-port=0",
             ])

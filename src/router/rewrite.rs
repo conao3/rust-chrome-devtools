@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub(super) fn strip_page_id_schema(line: &str) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -57,13 +58,28 @@ pub(super) fn rewrite_selected_page(line: &str, page_id: u64) -> String {
     value.to_string()
 }
 
-pub(super) fn collect_raw_uids(value: &serde_json::Value, out: &mut Vec<String>) {
+/// The distinct raw uids of one response, in the order they first appear.
+#[derive(Default)]
+pub(crate) struct RawUids<'a> {
+    seen: HashSet<&'a str>,
+    pub(crate) ordered: Vec<String>,
+}
+
+impl<'a> RawUids<'a> {
+    fn push(&mut self, raw_uid: &'a str) {
+        if self.seen.insert(raw_uid) {
+            self.ordered.push(raw_uid.to_string());
+        }
+    }
+}
+
+pub(super) fn collect_raw_uids<'a>(value: &'a serde_json::Value, out: &mut RawUids<'a>) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, value) in map {
                 if key == "uid" {
                     if let Some(raw_uid) = value.as_str() {
-                        push_unique(out, raw_uid);
+                        out.push(raw_uid);
                     }
                 } else {
                     collect_raw_uids(value, out);
@@ -79,12 +95,6 @@ pub(super) fn collect_raw_uids(value: &serde_json::Value, out: &mut Vec<String>)
             collect_text_uids(text, out);
         }
         _ => {}
-    }
-}
-
-pub(super) fn push_unique(out: &mut Vec<String>, value: &str) {
-    if !out.iter().any(|item| item == value) {
-        out.push(value.to_string());
     }
 }
 
@@ -180,10 +190,10 @@ pub(super) fn scan_snapshot_text_uids<'a>(
     on_part(SnapshotTextPart::Segment(&text[emitted..]));
 }
 
-pub(crate) fn collect_text_uids(text: &str, out: &mut Vec<String>) {
+pub(crate) fn collect_text_uids<'a>(text: &'a str, out: &mut RawUids<'a>) {
     scan_snapshot_text_uids(text, |part| {
         if let SnapshotTextPart::Uid(raw_uid) = part {
-            push_unique(out, raw_uid);
+            out.push(raw_uid);
         }
     });
 }
@@ -245,8 +255,9 @@ pub(super) fn rewrite_uid_response(
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
         return Ok(line.to_string());
     };
-    let mut raw_uids = Vec::new();
-    collect_raw_uids(&value, &mut raw_uids);
+    let mut collected = RawUids::default();
+    collect_raw_uids(&value, &mut collected);
+    let raw_uids = collected.ordered;
     if raw_uids.is_empty() {
         return Ok(line.to_string());
     }
