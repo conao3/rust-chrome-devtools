@@ -1,0 +1,552 @@
+{
+  "base": "29109f0cd7a56432d233a5a914d112381713fcc0",
+  "scope": "Full-file automated scan of all tracked files under src, tests, proofs and nix, plus Makefile and flake.nix. Manual review of flagged sections and callers. Checks cover test bodies, assertion patterns, wrapper bodies, repeated blocks, comments, unused paths and sleep sites. Stage 1 candidates require independent verification.",
+  "exclusions": "No unconditionally passing test established. Preserve child-process waits in cancellation tests, the delayed WebSocket fragment that crosses a poll timeout, bounded polling, concurrency fixtures and user-requested batch delays.",
+  "findings": [
+    {
+      "id": "S01",
+      "category": "Test environment",
+      "location": "tests/daemon/real_chrome.rs:51-65,299-310",
+      "evidence": "The fixture maps crossorigin.test to loopback but Chromium inherits proxy settings. The cross-frame input lookup times out under the VM defaults. Compare the local exclusion command in baseline.json. Keep real cross-origin coverage."
+    },
+    {
+      "id": "S02",
+      "category": "Batch validation",
+      "location": "src/batch.rs:172-175,249-317,347-352 and src/cli.rs:636-651",
+      "evidence": "A non-string $ref passes validation. A valid first tool can run before a second step with Args {\"x\":{\"$ref\":1}} fails resolution. The error branch emits empty Steps even though the first call ran. Check reference types before executing any step or preserve completed results."
+    },
+    {
+      "id": "S03",
+      "category": "Session handling",
+      "location": "src/cli.rs:514-529 and src/router/control.rs:38-41,62-76",
+      "evidence": "The new-tab recovery path checks ActiveSessions (owned bindings), defaults missing data to zero, then forces a stop. An idle unbound session counts in Sessions and would block normal stop. Exercise recovery with one unbound session and verify whether discarding it is intended."
+    },
+    {
+      "id": "S04",
+      "category": "Weak assertion",
+      "location": "src/output.rs:276-280",
+      "evidence": "The wide-character test accepts empty or one-line output because windows(2).all has no pairs. Check the expected body and use the existing closed-block assertion. Unequal widths can fail this test, so retain it."
+    },
+    {
+      "id": "S05",
+      "category": "Fixed delay",
+      "location": "src/tests/session.rs:141-148",
+      "evidence": "The touch test waits 5 ms for wall time to advance. Backdate last_used_at as the adjacent expiry test does and check that touch advances it."
+    },
+    {
+      "id": "S06",
+      "category": "Redundant wrapper",
+      "location": "src/daemon.rs:155-159,171-173",
+      "evidence": "current_port forwards unchanged to read_runtime_port. Both names have callers. Check that one name covers both uses."
+    },
+    {
+      "id": "S07",
+      "category": "Redundant wrapper",
+      "location": "src/router/tabs.rs:109-115",
+      "evidence": "forward_line only calls mcp.forward with the same arguments and result. Check route.rs callers against direct method calls."
+    },
+    {
+      "id": "S08",
+      "category": "Unused branch",
+      "location": "src/output.rs:16-19,46-53 and src/cli.rs:299",
+      "evidence": "Response.text is None at every construction site, including tests. The custom text override has no caller in this binary."
+    },
+    {
+      "id": "S09",
+      "category": "Unreachable branch",
+      "location": "src/batch.rs:372-376",
+      "evidence": "str::split on a dot always yields a first part, even for the empty string. The initial None return cannot run. Preserve the distinct missing-label return."
+    },
+    {
+      "id": "S10",
+      "category": "No-op",
+      "location": "src/tests/cdp.rs:515,538",
+      "evidence": "The only mutable use of head is a discarded mutable borrow. Check that an immutable binding suffices."
+    },
+    {
+      "id": "S11",
+      "category": "Repeated comment",
+      "location": "src/tests/daemon.rs:309-313",
+      "evidence": "The comment stating both operations succeed repeats the ok_socket and ok_pid setup and unwrap. The preceding failure cases document cleanup obligations and are useful."
+    },
+    {
+      "id": "S12",
+      "category": "Duplicate logic",
+      "location": "src/router/client.rs:196-206,218-225,235-245,266-274",
+      "evidence": "Four response paths write bytes, newline and flush with the same client error mapping. Share only the write operation. Session touch timing differs."
+    },
+    {
+      "id": "S13",
+      "category": "Duplicate logic",
+      "location": "src/router/tabs.rs:124-178",
+      "evidence": "Three page readers walk result.structuredContent.pages. Share the array lookup while retaining the different empty and selection semantics."
+    },
+    {
+      "id": "S14",
+      "category": "Duplicate logic",
+      "location": "src/cdp/script.rs:103-111,128-136",
+      "evidence": "Both evaluation formats repeat result extraction, exception mapping and remote object lookup. Preserve the separate returnByValue and release behavior."
+    },
+    {
+      "id": "S15",
+      "category": "Duplicate logic",
+      "location": "src/config.rs:131-169,192-238",
+      "evidence": "Two writers repeat nonce naming and exclusive mode-0600 temporary file setup. Keep replacement by rename separate from create-if-absent publication and sync."
+    },
+    {
+      "id": "S16",
+      "category": "Duplicate logic",
+      "location": "src/tests/cdp.rs:198-222,521-537,705-722",
+      "evidence": "Multiple client frame readers duplicate extended length and mask decoding. Preserve EOF and close handling and the independent mask assertion."
+    },
+    {
+      "id": "S17",
+      "category": "Duplicate logic",
+      "location": "tests/daemon/client.rs:41-59,119-137",
+      "evidence": "tool_call and raw_tool_call build the same JSON-RPC envelope. The numeric helper can delegate with a converted id while preserving arbitrary JSON ids."
+    },
+    {
+      "id": "S18",
+      "category": "Redundant setup",
+      "location": "tests/daemon/batch.rs:125-158",
+      "evidence": "Two invalid-step tests launch a daemon even though parse_steps rejects the input before execute_batch. Verify both diagnostics with the daemon stopped. Keep the valid and bind-error integration cases."
+    }
+  ],
+  "coverage_columns": [
+    "lines",
+    "bytes",
+    "test_functions"
+  ],
+  "coverage": {
+    "Makefile": [
+      22,
+      304,
+      0
+    ],
+    "flake.nix": [
+      73,
+      1948,
+      0
+    ],
+    "nix/chrome-devtools-mcp.nix": [
+      103,
+      3976,
+      0
+    ],
+    "nix/mcp-tool-queues.json": [
+      52,
+      1183,
+      0
+    ],
+    "nix/mcp-tool-queues.mjs": [
+      34,
+      1590,
+      0
+    ],
+    "nix/package.nix": [
+      45,
+      1277,
+      0
+    ],
+    "proofs/Proofs.lean": [
+      4,
+      99,
+      0
+    ],
+    "proofs/Proofs/ControlLine.lean": [
+      142,
+      5122,
+      0
+    ],
+    "proofs/Proofs/Gate.lean": [
+      113,
+      4934,
+      0
+    ],
+    "proofs/Proofs/SessionRegistry.lean": [
+      116,
+      4379,
+      0
+    ],
+    "proofs/Proofs/TargetUrl.lean": [
+      51,
+      1912,
+      0
+    ],
+    "proofs/lake-manifest.json": [
+      6,
+      138,
+      0
+    ],
+    "proofs/lakefile.toml": [
+      5,
+      74,
+      0
+    ],
+    "proofs/lean-toolchain": [
+      1,
+      25,
+      0
+    ],
+    "src/batch.rs": [
+      398,
+      14791,
+      0
+    ],
+    "src/cdp/dialog.rs": [
+      122,
+      4790,
+      0
+    ],
+    "src/cdp/files.rs": [
+      141,
+      5156,
+      0
+    ],
+    "src/cdp/input.rs": [
+      487,
+      17047,
+      0
+    ],
+    "src/cdp/mod.rs": [
+      15,
+      305,
+      0
+    ],
+    "src/cdp/page.rs": [
+      852,
+      33433,
+      0
+    ],
+    "src/cdp/script.rs": [
+      175,
+      7305,
+      0
+    ],
+    "src/cdp/ws.rs": [
+      568,
+      21422,
+      0
+    ],
+    "src/cli.rs": [
+      893,
+      35484,
+      0
+    ],
+    "src/config.rs": [
+      379,
+      12457,
+      0
+    ],
+    "src/daemon.rs": [
+      1260,
+      43704,
+      0
+    ],
+    "src/display.rs": [
+      731,
+      25831,
+      0
+    ],
+    "src/error.rs": [
+      66,
+      1908,
+      0
+    ],
+    "src/frame.rs": [
+      468,
+      15641,
+      0
+    ],
+    "src/grammar.rs": [
+      181,
+      6378,
+      2
+    ],
+    "src/lock.rs": [
+      255,
+      8239,
+      0
+    ],
+    "src/main.rs": [
+      31,
+      470,
+      0
+    ],
+    "src/mcp.rs": [
+      888,
+      32295,
+      9
+    ],
+    "src/output.rs": [
+      389,
+      13375,
+      3
+    ],
+    "src/profile_diagnostics.rs": [
+      73,
+      2687,
+      0
+    ],
+    "src/router/client.rs": [
+      283,
+      10406,
+      0
+    ],
+    "src/router/control.rs": [
+      347,
+      12714,
+      0
+    ],
+    "src/router/diagnostics.rs": [
+      131,
+      3784,
+      0
+    ],
+    "src/router/jsonrpc.rs": [
+      251,
+      7252,
+      0
+    ],
+    "src/router/mod.rs": [
+      42,
+      882,
+      0
+    ],
+    "src/router/native/mod.rs": [
+      7,
+      119,
+      0
+    ],
+    "src/router/native/registry.rs": [
+      321,
+      17607,
+      0
+    ],
+    "src/router/native/run.rs": [
+      452,
+      18609,
+      0
+    ],
+    "src/router/peer.rs": [
+      182,
+      5661,
+      0
+    ],
+    "src/router/rewrite.rs": [
+      340,
+      10777,
+      0
+    ],
+    "src/router/route.rs": [
+      395,
+      16058,
+      0
+    ],
+    "src/router/runtime.rs": [
+      430,
+      16012,
+      0
+    ],
+    "src/router/session.rs": [
+      544,
+      18843,
+      0
+    ],
+    "src/router/settings.rs": [
+      174,
+      6156,
+      0
+    ],
+    "src/router/tabs.rs": [
+      723,
+      23487,
+      0
+    ],
+    "src/router/upload.rs": [
+      268,
+      8421,
+      0
+    ],
+    "src/tests/batch.rs": [
+      87,
+      3038,
+      6
+    ],
+    "src/tests/cdp.rs": [
+      837,
+      35230,
+      18
+    ],
+    "src/tests/config.rs": [
+      291,
+      9012,
+      20
+    ],
+    "src/tests/daemon.rs": [
+      496,
+      20182,
+      11
+    ],
+    "src/tests/launch.rs": [
+      354,
+      11441,
+      25
+    ],
+    "src/tests/lock.rs": [
+      90,
+      2910,
+      8
+    ],
+    "src/tests/mod.rs": [
+      13,
+      173,
+      0
+    ],
+    "src/tests/output.rs": [
+      50,
+      1703,
+      4
+    ],
+    "src/tests/properties.rs": [
+      405,
+      15699,
+      4
+    ],
+    "src/tests/protocol.rs": [
+      430,
+      15330,
+      23
+    ],
+    "src/tests/session.rs": [
+      272,
+      9493,
+      16
+    ],
+    "src/tests/tool_filter.rs": [
+      167,
+      6398,
+      9
+    ],
+    "src/tool_filter.rs": [
+      270,
+      9654,
+      0
+    ],
+    "tests/daemon/batch.rs": [
+      158,
+      4584,
+      5
+    ],
+    "tests/daemon/client.rs": [
+      137,
+      3903,
+      0
+    ],
+    "tests/daemon/concurrency.rs": [
+      168,
+      5248,
+      3
+    ],
+    "tests/daemon/connections.rs": [
+      165,
+      5481,
+      6
+    ],
+    "tests/daemon/disabled_tools.rs": [
+      270,
+      9184,
+      6
+    ],
+    "tests/daemon/display.rs": [
+      679,
+      23153,
+      10
+    ],
+    "tests/daemon/fake_devtools.rs": [
+      693,
+      26652,
+      0
+    ],
+    "tests/daemon/harness.rs": [
+      475,
+      15740,
+      0
+    ],
+    "tests/daemon/lifecycle.rs": [
+      109,
+      3640,
+      4
+    ],
+    "tests/daemon/main.rs": [
+      18,
+      343,
+      0
+    ],
+    "tests/daemon/native_tools.rs": [
+      412,
+      12855,
+      5
+    ],
+    "tests/daemon/pages.rs": [
+      538,
+      16345,
+      12
+    ],
+    "tests/daemon/real_chrome.rs": [
+      453,
+      14905,
+      1
+    ],
+    "tests/daemon/recovery.rs": [
+      361,
+      11297,
+      8
+    ],
+    "tests/daemon/sessions.rs": [
+      251,
+      8172,
+      8
+    ],
+    "tests/daemon/uids.rs": [
+      200,
+      5728,
+      5
+    ],
+    "tests/daemon/upload_file.rs": [
+      523,
+      16998,
+      9
+    ],
+    "tests/fixtures/fake-chrome-server.sh": [
+      11,
+      542,
+      0
+    ],
+    "tests/fixtures/fake-chrome.sh": [
+      4,
+      161,
+      0
+    ],
+    "tests/fixtures/fake-mcp.sh": [
+      306,
+      13224,
+      0
+    ],
+    "tests/fixtures/fake-sellaite.sh": [
+      29,
+      1219,
+      0
+    ],
+    "tests/paramfile_stdin.rs": [
+      39,
+      1390,
+      1
+    ],
+    "tests/profile_runtime.rs": [
+      704,
+      24677,
+      11
+    ]
+  }
+}

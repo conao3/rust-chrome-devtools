@@ -1,0 +1,73 @@
+{
+  "base": "29109f0cd7a56432d233a5a914d112381713fcc0",
+  "environment": "Codex Cloud Linux, Rust 1.100.1, Chromium, warm debug build. Other audit commands may overlap.",
+  "command": "cargo test --locked",
+  "clock": "Python monotonic_ns around each Cargo process",
+  "runs": [
+    {
+      "run": 1,
+      "wall_ns": 23040152363,
+      "exit_code": 101
+    },
+    {
+      "run": 2,
+      "wall_ns": 25216582770,
+      "exit_code": 101
+    },
+    {
+      "run": 3,
+      "wall_ns": 23320622128,
+      "exit_code": 101
+    },
+    {
+      "run": 4,
+      "wall_ns": 25308917483,
+      "exit_code": 101
+    },
+    {
+      "run": 5,
+      "wall_ns": 24339397047,
+      "exit_code": 101
+    },
+    {
+      "run": 6,
+      "wall_ns": 24112066290,
+      "exit_code": 101
+    },
+    {
+      "run": 7,
+      "wall_ns": 23129081913,
+      "exit_code": 101
+    },
+    {
+      "run": 8,
+      "wall_ns": 22915870182,
+      "exit_code": 101
+    },
+    {
+      "run": 9,
+      "wall_ns": 22866455396,
+      "exit_code": 101
+    },
+    {
+      "run": 10,
+      "wall_ns": 23330827200,
+      "exit_code": 101
+    }
+  ],
+  "median_seconds": 23.325724664,
+  "failures_each_run": [
+    "real_chrome::iframe_elements_are_reachable_with_the_frame_separator"
+  ],
+  "passed_each_run": 239,
+  "unreached_each_run": 12,
+  "flaky_tests_observed": [],
+  "interpretation": "Same failure in all default runs. Cargo stops before paramfile_stdin and profile_runtime. No flake inference for unreached targets.",
+  "local_fixture_check": {
+    "command": "NO_PROXY=localhost,127.0.0.1,crossorigin.test no_proxy=localhost,127.0.0.1,crossorigin.test cargo test --locked",
+    "exit_code": 0,
+    "wall_seconds": 21.291,
+    "passed": 252,
+    "ignored": 0
+  }
+}

@@ -1,0 +1,107 @@
+chrome-devtools 2.13.1 | binary only, no Rust library target
+Global flags: --output json|text|table (default json), --debug, -h/--help, root -V/--version
+Exit codes: 0 success, 252 parameter/config, 254 target/busy, 255 other
+Named values support file:// expansion except URLs. Operation help accepts trailing help.
+
+CLI (Clap usage and options, excluding common flags)
+chrome-devtools session create-session [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools session list-sessions [OPTIONS]
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml (every profile when omitted)
+chrome-devtools session close-session [OPTIONS] --profile <PROFILE> --session-id <SESSION_ID>
+  --profile <PROFILE>        Profile name from ~/.config/chrome-devtools/config.toml
+  --session-id <SESSION_ID>  Session id minted by `session create-session`
+chrome-devtools mcp list-tools [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools mcp run-batch [OPTIONS] --profile <PROFILE> --session-id <SESSION_ID> --steps <STEPS>...
+  --profile <PROFILE>          Profile name from ~/.config/chrome-devtools/config.toml
+  --session-id <SESSION_ID>    Session id minted by `session create-session`
+  --steps <STEPS>...           Steps: JSON arrays, JSON objects, or shorthand Type=tool,Name=...,Args={...} (space-separated; file:// reads a file)
+  --output-file <OUTPUT_FILE>  Write the output to this file instead of standard output
+  --fail-fast                  Stop after the first errored tool step
+  --no-fail-fast               Continue after errored tool steps (default)
+chrome-devtools mcp forward-requests [OPTIONS] --profile <PROFILE> --session-id <SESSION_ID>
+  --profile <PROFILE>        Profile name from ~/.config/chrome-devtools/config.toml
+  --session-id <SESSION_ID>  Session id minted by `session create-session`
+chrome-devtools mcp list-direct-tools [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools mcp forward-direct-requests [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools daemon start-daemon [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools daemon get-daemon-status [OPTIONS]
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml (every profile when omitted)
+chrome-devtools daemon stop-daemon [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+  --force              Stop even while other agents may be using it
+  --no-force           Refuse to stop while other agents may be using it (default)
+internal chrome-devtools daemon run-daemon [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+internal chrome-devtools daemon run-sellaite-chrome [OPTIONS] --profile <PROFILE> --port <PORT>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+  --port <PORT>        Chrome remote debugging port
+chrome-devtools profile list-profiles [OPTIONS]
+chrome-devtools profile doctor [OPTIONS]
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml (every profile when omitted)
+chrome-devtools profile get-profile-status [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+chrome-devtools profile start-profile [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>
+  --display <DISPLAY>  auto, sellaite, host
+  --force
+  --no-force
+chrome-devtools profile stop-profile [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+  --force              Stop even while other agents may be using it
+  --no-force           Refuse to stop while other agents may be using it (default)
+chrome-devtools profile new-tab [OPTIONS] --profile <PROFILE>
+  --profile <PROFILE>  Profile name from ~/.config/chrome-devtools/config.toml
+  --url <URL>          URL to open in the new tab [default: about:blank]
+
+Config: ~/.config/chrome-devtools/config.toml, [[profiles]] name, user_data_dir, wayland_display, disabled_tools
+Environment overrides
+CHROME
+CHROME_DEVTOOLS_BIND_TIMEOUT_SECS
+CHROME_DEVTOOLS_CHROME_EXTRA_ARGS
+CHROME_DEVTOOLS_CONTROL_TIMEOUT_SECS
+CHROME_DEVTOOLS_CONTROL_WARN_LATENCY_MS
+CHROME_DEVTOOLS_DIAGNOSTIC_WINDOW_SECS
+CHROME_DEVTOOLS_DISABLED_TOOLS
+CHROME_DEVTOOLS_DISPLAY
+CHROME_DEVTOOLS_FORWARD_WARN_LATENCY_MS
+CHROME_DEVTOOLS_LOCK_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_ABANDONED_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_COMMAND
+CHROME_DEVTOOLS_MCP_GATE_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_HEAVY_REQUEST_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_MAX_OLD_SPACE_MB
+CHROME_DEVTOOLS_MCP_PROBE_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_RECYCLE_MB
+CHROME_DEVTOOLS_MCP_REQUEST_TIMEOUT_SECS
+CHROME_DEVTOOLS_MCP_VERSION
+CHROME_DEVTOOLS_SELLAITE_COMMAND
+CHROME_DEVTOOLS_SESSION_IDLE_TTL_SECS
+CHROME_DEVTOOLS_SESSION_REAPER_INTERVAL_MS
+CHROME_DEVTOOLS_UPLOAD_FILE_CDP_FALLBACK
+
+Batch: Steps, Error. Type=tool Name Args Label OnError=continue|stop or Type=sleep_ms Ms Label
+References: {"$ref":"label.path.0"}. Tool entries include Type Name Label Result Error and optional Navigated.
+MCP: newline JSON-RPC, tools/list and tools/call. Upstream tools depend on MCP version and disabled_tools.
+Session fields: SessionId Created LastUsed Owned OwnerPid Page PageCreatedByDaemon PageUrl TargetId SnapshotEpoch
+Daemon control verbs: status stop session_create ensure_chrome session_list session_close session_page session_attach bind
+
+Native tools (before filtering), with JSON input schemas
+goto {"type":"object","properties":{"url":{"type":"string"},"waitSelector":{"type":"string","description":"CSS selector to wait for after navigation"},"waitExpression":{"type":"string","description":"JS expression to wait for after navigation; mutually exclusive with waitSelector"},"timeout":{"type":"number","description":"max wait in ms (default 30000, max 120000)"},"interval":{"type":"number","description":"poll interval in ms (default 250)"}},"required":["url"]}
+screenshot_quiet {"type":"object","properties":{"filePath":{"type":"string","description":"absolute output path under HOME or the OS temp directory"},"format":{"type":"string","enum":["png","jpeg","webp"],"description":"default png"},"quality":{"type":"number","description":"JPEG/WebP quality from 0 to 100"},"fullPage":{"type":"boolean","description":"capture the whole scrollable page instead of the viewport"},"selector":{"type":"string","description":"CSS selector (top document) of the element to capture; mutually exclusive with fullPage"}},"required":["filePath"]}
+wait_for_js {"type":"object","properties":{"expression":{"type":"string","description":"JS expression evaluated on the page; resolves when truthy"},"selector":{"type":"string","description":"CSS selector; resolves when it matches an element (alternative to expression)"},"timeout":{"type":"number","description":"max wait in ms (default 30000, max 120000)"},"interval":{"type":"number","description":"poll interval in ms (default 500)"}}}
+click_at {"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}
+click_selector {"type":"object","properties":{"selector":{"type":"string","description":"CSS selector; prefix iframe selectors with >>> to reach inside iframes, e.g. iframe#a >>> input"}},"required":["selector"]}
+click_text {"type":"object","properties":{"text":{"type":"string","description":"visible text or aria-label to match; case and whitespace are normalized"},"exact":{"type":"boolean","description":"match the whole label instead of a substring (default false)"},"index":{"type":"number","description":"1-based number from list_clickables, to disambiguate when text matches several elements"}},"required":["text"]}
+list_clickables {"type":"object","properties":{"filter":{"type":"string","description":"only list elements whose label contains this text"}},"required":[]}
+dispatch_key {"type":"object","properties":{"key":{"type":"string"},"modifiers":{"type":"number","description":"bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8"}},"required":["key"]}
+set_file_input {"type":"object","properties":{"selector":{"type":"string","description":"CSS selector for an input[type=file] on the session page; prefix iframe selectors with >>> to reach inside iframes, e.g. iframe#a >>> input[type=file]"},"filePaths":{"type":"array","items":{"type":"string"},"description":"absolute paths under $HOME or the OS temp directory"}},"required":["selector","filePaths"]}
+print_pdf_quiet {"type":"object","properties":{"filePath":{"type":"string"},"landscape":{"type":"boolean","description":"default false"},"printBackground":{"type":"boolean","description":"default true"},"scale":{"type":"number","description":"0.1 to 2.0"}},"required":["filePath"]}
+close_page_quiet {"type":"object","properties":{}}
+type_into {"type":"object","properties":{"selector":{"type":"string","description":"CSS selector; prefix iframe selectors with >>> to reach inside iframes, e.g. iframe#a >>> input"},"text":{"type":"string"},"clear":{"type":"boolean","description":"select all and delete before inserting (default false)"}},"required":["selector","text"]}
+evaluate_script {"type":"object","properties":{"function":{"type":"string","description":"JavaScript source to execute in the page. Provide either this or sourcePath. With format \"function\" (default) it is a function declaration, called with no arguments and awaited, e.g. `() => document.title` or `async () => (await fetch(\"/api\")).status`."},"sourcePath":{"type":"string","description":"Absolute path of a JavaScript file under HOME or the OS temp directory; provide either this or function."},"format":{"type":"string","enum":["function","script"],"description":"\"function\" (default) treats the source as a function declaration; \"script\" evaluates it as classic JavaScript (a promise result is awaited) and does not take args."},"args":{"type":"array","items":{"type":"string","description":"The uid of an element on the page from the page content snapshot"},"description":"Element uids from take_snapshot to pass to the function; such a call is run by chrome-devtools-mcp."},"filePath":{"type":"string","description":"Absolute path under HOME or the OS temp directory to save the output to (its extension becomes .json); omit to return the output inline."},"waitForStableDom":{"type":"boolean","description":"Wait, after the script, until the DOM has not changed for 100ms (at most 3s). Pass false if the script only reads data. Defaults to true."},"timeout":{"type":"number","description":"max time for the script in ms (default 120000, max 300000)"}}}
+navigate_page {"type":"object","properties":{"type":{"type":"string","enum":["url","back","forward","reload"],"description":"Navigate the page by URL, back or forward in history, or reload (default url when url is given)."},"url":{"type":"string","description":"Target URL (only type=url)"},"ignoreCache":{"type":"boolean","description":"Whether to ignore cache on reload."},"timeout":{"type":"integer","description":"Maximum wait time in milliseconds (default 30000, max 120000; 0 means the default)."},"initScript":{"type":"string","description":"A JavaScript script to be executed on each new document before any other scripts for the next navigation."},"handleBeforeUnload":{"type":"string","enum":["accept"],"description":"beforeunload dialogs are accepted; \"dismiss\" is refused."}}}
