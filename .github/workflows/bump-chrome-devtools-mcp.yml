@@ -27,6 +27,10 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-bump-chrome-devtools-mcp-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
 
       - name: Check latest version
         id: check
