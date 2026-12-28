@@ -19,7 +19,9 @@ Install from crates.io, mint a session, run a multi-step browser batch on an iso
 ```sh
 cargo install chrome-devtools
 SESSION=$(chrome-devtools session create-session --profile default | jq -r .SessionId)
-chrome-devtools mcp run-batch --profile default --session-id "$SESSION" --steps   'Type=tool,Name=goto,Args={"url":"https://example.com"}'   'Type=tool,Name=evaluate_script,Label=title,Args={"function":"() => document.title"}'
+chrome-devtools mcp run-batch --profile default --session-id "$SESSION" --steps \
+  'Type=tool,Name=goto,Args={"url":"https://example.com"}' \
+  'Type=tool,Name=evaluate_script,Label=title,Args={"function":"() => document.title"}'
 chrome-devtools session close-session --profile default --session-id "$SESSION"
 ```
 
@@ -51,10 +53,7 @@ Agent A clicks on Agent B's newly selected tab instead of its own page.
       "Type": "tool",
       "Name": "evaluate_script",
       "Label": "title",
-      "Result": { "content": [{ "type": "text", "text": "Script ran on page and returned:
-```json
-"Example Domain"
-```" }] },
+      "Result": { "content": [{ "type": "text", "text": "Script ran on page and returned:\n```json\n\"Example Domain\"\n```" }] },
       "Error": null
     }
   ]
